@@ -1,0 +1,558 @@
+//! GitHub access: token from `gh`, read-only GraphQL queries (S1), pure parsers.
+//!
+//! The token is never stored beyond a `Client` and never placed in an error message (S2).
+
+use crate::model::{PullRequest, RepoInfo, RepoSet, Snapshot};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const GRAPHQL_URL: &str = "https://api.github.com/graphql";
+const MSG_NO_AUTH: &str = "GitHub CLI nÃ£o autenticado. Rode `gh auth login`.";
+const MSG_BAD_TOKEN: &str = "Token invÃ¡lido. Rode `gh auth login`.";
+const MSG_RATE_LIMIT: &str = "Limite de requisiÃ§Ãµes do GitHub atingido. Tente novamente mais tarde.";
+const MAX_REPO_PAGES: usize = 20;
+
+/// Runs `gh auth token` (no console window); falls back to env GITHUB_TOKEN.
+pub fn get_token() -> Result<String, String> {
+    if let Some(t) = gh_token() {
+        return Ok(t);
+    }
+    token_from(std::env::var("GITHUB_TOKEN").ok())
+}
+
+fn gh_token() -> Option<String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["auth", "token"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Fallback step of `get_token`, separated for tests.
+fn token_from(env: Option<String>) -> Result<String, String> {
+    match env.map(|t| t.trim().to_string()) {
+        Some(t) if !t.is_empty() => Ok(t),
+        _ => Err(MSG_NO_AUTH.to_string()),
+    }
+}
+
+pub struct Client {
+    token: String,
+}
+
+impl Client {
+    pub fn new(token: String) -> Self {
+        Self { token }
+    }
+
+    /// All open PRs for R1/R2/R3a/R3b, unfiltered.
+    pub fn fetch_snapshot(&self) -> Result<Snapshot, String> {
+        let data = self.graphql(SNAPSHOT_QUERY, json!({}))?;
+        let mut s = parse_snapshot(&data)?;
+        s.fetched_at = now_unix();
+        Ok(s)
+    }
+
+    /// Repos the user can access (owner, collaborator, org member), sorted.
+    pub fn list_repos(&self) -> Result<Vec<RepoInfo>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_REPO_PAGES {
+            let data = self.graphql(REPOS_QUERY, json!({ "cursor": cursor }))?;
+            let (mut page, next) = parse_repos_page(&data)?;
+            all.append(&mut page);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        all.sort_by(|a, b| {
+            a.name_with_owner
+                .to_lowercase()
+                .cmp(&b.name_with_owner.to_lowercase())
+        });
+        all.dedup_by(|a, b| a.name_with_owner == b.name_with_owner);
+        Ok(all)
+    }
+
+    /// POSTs a read-only GraphQL query and returns its `data` object.
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut resp = agent
+            .post(GRAPHQL_URL)
+            .header("Authorization", &format!("bearer {}", self.token))
+            .header("User-Agent", "Prism")
+            .header("Accept", "application/json")
+            .send_json(json!({ "query": query, "variables": variables }))
+            .map_err(net_error)?;
+
+        let status = resp.status().as_u16();
+        let rate_exhausted = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0");
+        if status != 200 {
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_string()
+                .unwrap_or_default();
+            return Err(status_error(status, rate_exhausted, &body));
+        }
+        let body: Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|_| "Resposta invÃ¡lida do GitHub.".to_string())?;
+        extract_data(body)
+    }
+}
+
+/// R4: keep only PRs whose repo is in `repos`.
+pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
+    let keep = |v: Vec<PullRequest>| -> Vec<PullRequest> {
+        v.into_iter().filter(|p| repos.contains(&p.repo)).collect()
+    };
+    Snapshot {
+        mine: keep(s.mine),
+        review_requested: keep(s.review_requested),
+        with_threads: keep(s.with_threads),
+        fetched_at: s.fetched_at,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queries (S1: queries only, never mutations)
+// ---------------------------------------------------------------------------
+
+const SNAPSHOT_QUERY: &str = r#"
+query {
+  viewer { login }
+  mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
+    nodes { ...PrThreads }
+  }
+  review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
+    nodes { ...Pr }
+  }
+  reviewed: search(type: ISSUE, first: 50, query: "is:pr is:open reviewed-by:@me -author:@me archived:false") {
+    nodes { ...PrThreads }
+  }
+}
+fragment Pr on PullRequest {
+  number title url isDraft updatedAt
+  author { login }
+  repository { nameWithOwner }
+}
+fragment PrThreads on PullRequest {
+  ...Pr
+  reviewThreads(first: 100) {
+    nodes { isResolved comments(first: 1) { nodes { author { login } } } }
+  }
+}
+"#;
+
+const REPOS_QUERY: &str = r#"
+query($cursor: String) {
+  viewer {
+    repositories(first: 100, after: $cursor,
+      affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      isArchived: false, orderBy: {field: NAME, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { nameWithOwner isPrivate }
+    }
+  }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Error mapping (never includes the token)
+// ---------------------------------------------------------------------------
+
+fn net_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Timeout(_) => "Tempo esgotado ao contatar o GitHub.".to_string(),
+        ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
+            "Sem conexÃ£o com o GitHub.".to_string()
+        }
+        _ => "Falha de rede ao contatar o GitHub.".to_string(),
+    }
+}
+
+fn status_error(status: u16, rate_exhausted: bool, body: &str) -> String {
+    match status {
+        401 => MSG_BAD_TOKEN.to_string(),
+        429 => MSG_RATE_LIMIT.to_string(),
+        403 if rate_exhausted || body.to_lowercase().contains("rate limit") => {
+            MSG_RATE_LIMIT.to_string()
+        }
+        403 => "Acesso negado pelo GitHub (HTTP 403).".to_string(),
+        s if s >= 500 => format!("GitHub indisponÃ­vel (HTTP {s})."),
+        s => format!("Erro do GitHub (HTTP {s})."),
+    }
+}
+
+/// Returns `data` from a GraphQL response body. Partial data (e.g. some org
+/// blocked by SAML) is accepted; errors only fail when there is no data.
+fn extract_data(body: Value) -> Result<Value, String> {
+    match body.get("data") {
+        Some(d) if d.is_object() => Ok(d.clone()),
+        _ => Err(graphql_error(&body)),
+    }
+}
+
+fn graphql_error(body: &Value) -> String {
+    let first = body.get("errors").and_then(|e| e.get(0));
+    let kind = first.and_then(|e| e.get("type")).and_then(Value::as_str);
+    if kind == Some("RATE_LIMITED") {
+        return MSG_RATE_LIMIT.to_string();
+    }
+    match first.and_then(|e| e.get("message")).and_then(Value::as_str) {
+        Some(m) => {
+            let m: String = m.chars().take(160).collect();
+            format!("Erro na consulta ao GitHub: {m}")
+        }
+        None => "Resposta invÃ¡lida do GitHub.".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsers
+// ---------------------------------------------------------------------------
+
+/// Parses the `data` object of SNAPSHOT_QUERY. `fetched_at` is left at 0.
+pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
+    let viewer = data
+        .pointer("/viewer/login")
+        .and_then(Value::as_str)
+        .ok_or("Resposta invÃ¡lida do GitHub (viewer).")?;
+
+    let nodes = |alias: &str| -> Result<&Vec<Value>, String> {
+        data.get(alias)
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Resposta invÃ¡lida do GitHub ({alias})."))
+    };
+
+    let mut mine = Vec::new();
+    let mut with_threads = Vec::new();
+    for n in nodes("mine")? {
+        if let Some(pr) = parse_pr(n) {
+            // R3a: user's PR with any unresolved thread.
+            let open = count_threads(n, |_| true);
+            if open > 0 {
+                with_threads.push(PullRequest { open_threads: open, ..pr.clone() });
+            }
+            mine.push(pr);
+        }
+    }
+
+    let review_requested: Vec<PullRequest> =
+        nodes("review")?.iter().filter_map(parse_pr).collect();
+
+    for n in nodes("reviewed")? {
+        if let Some(pr) = parse_pr(n) {
+            // R3b: unresolved threads started by the viewer on someone else's PR.
+            let open = count_threads(n, |starter| starter == Some(viewer));
+            if open > 0 && pr.author != viewer {
+                with_threads.push(PullRequest { open_threads: open, ..pr });
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    with_threads.retain(|p| seen.insert(p.url.clone()));
+
+    let mut s = Snapshot { mine, review_requested, with_threads, fetched_at: 0 };
+    for v in [&mut s.mine, &mut s.review_requested, &mut s.with_threads] {
+        v.sort_by_key(|p| std::cmp::Reverse(p.updated_at));
+    }
+    Ok(s)
+}
+
+/// Counts unresolved review threads whose first comment author passes `pred`.
+fn count_threads(pr: &Value, pred: impl Fn(Option<&str>) -> bool) -> u32 {
+    let Some(threads) = pr.pointer("/reviewThreads/nodes").and_then(Value::as_array) else {
+        return 0;
+    };
+    threads
+        .iter()
+        .filter(|t| t.get("isResolved").and_then(Value::as_bool) == Some(false))
+        .filter(|t| {
+            pred(
+                t.pointer("/comments/nodes/0/author/login")
+                    .and_then(Value::as_str),
+            )
+        })
+        .count() as u32
+}
+
+/// Parses one search node; non-PR nodes (empty objects) yield `None`.
+fn parse_pr(n: &Value) -> Option<PullRequest> {
+    let s = |p: &str| n.pointer(p).and_then(Value::as_str);
+    Some(PullRequest {
+        repo: s("/repository/nameWithOwner")?.to_string(),
+        number: n.get("number")?.as_u64()?,
+        title: s("/title").unwrap_or_default().to_string(),
+        url: s("/url")?.to_string(),
+        author: s("/author/login").unwrap_or("ghost").to_string(),
+        updated_at: s("/updatedAt").and_then(parse_iso8601).unwrap_or(0),
+        is_draft: n.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        open_threads: 0,
+    })
+}
+
+/// Parses the `data` object of REPOS_QUERY: (repos, next cursor if more pages).
+pub fn parse_repos_page(data: &Value) -> Result<(Vec<RepoInfo>, Option<String>), String> {
+    let r = data
+        .pointer("/viewer/repositories")
+        .ok_or("Resposta invÃ¡lida do GitHub (repositories).")?;
+    let repos = r
+        .get("nodes")
+        .and_then(Value::as_array)
+        .map(|ns| {
+            ns.iter()
+                .filter_map(|n| {
+                    Some(RepoInfo {
+                        name_with_owner: n.get("nameWithOwner")?.as_str()?.to_string(),
+                        is_private: n.get("isPrivate").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let more = r.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool) == Some(true);
+    let next = r
+        .pointer("/pageInfo/endCursor")
+        .and_then(Value::as_str)
+        .filter(|_| more)
+        .map(str::to_string);
+    Ok((repos, next))
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// "YYYY-MM-DDTHH:MM:SSZ" (fractional seconds tolerated) -> unix seconds UTC.
+pub fn parse_iso8601(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if !s.ends_with('Z') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + se)
+}
+
+/// Howard Hinnant's days_from_civil: days since 1970-01-01.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(resolved: bool, starter: Option<&str>) -> Value {
+        let author = starter.map(|l| json!({ "login": l })).unwrap_or(Value::Null);
+        json!({ "isResolved": resolved, "comments": { "nodes": [ { "author": author } ] } })
+    }
+
+    fn pr(repo: &str, n: u64, author: &str, updated: &str, threads: Vec<Value>) -> Value {
+        json!({
+            "number": n,
+            "title": format!("PR {n}"),
+            "url": format!("https://github.com/{repo}/pull/{n}"),
+            "isDraft": n.is_multiple_of(2),
+            "updatedAt": updated,
+            "author": { "login": author },
+            "repository": { "nameWithOwner": repo },
+            "reviewThreads": { "nodes": threads }
+        })
+    }
+
+    fn fixture() -> Value {
+        json!({
+            "viewer": { "login": "me" },
+            "mine": { "nodes": [
+                pr("me/a", 1, "me", "2024-01-01T00:00:00Z", vec![]),
+                pr("me/a", 2, "me", "2024-03-01T00:00:00Z",
+                   vec![thread(false, Some("bob")), thread(false, Some("me")), thread(true, Some("bob"))]),
+                pr("org/b", 3, "me", "2024-02-01T00:00:00Z", vec![thread(true, Some("bob"))]),
+                {}
+            ]},
+            "review": { "nodes": [
+                pr("org/b", 10, "bob", "2024-01-05T00:00:00Z", vec![]),
+                pr("org/c", 11, "ann", "2024-01-06T00:00:00Z", vec![])
+            ]},
+            "reviewed": { "nodes": [
+                // 2 unresolved by me, 1 resolved by me, 1 unresolved by bob -> 2
+                pr("org/c", 20, "ann", "2024-02-15T00:00:00Z",
+                   vec![thread(false, Some("me")), thread(false, Some("me")),
+                        thread(true, Some("me")), thread(false, Some("bob"))]),
+                // only others' / resolved threads -> excluded
+                pr("org/c", 21, "ann", "2024-04-01T00:00:00Z",
+                   vec![thread(false, Some("bob")), thread(true, Some("me")), thread(false, None)]),
+                // duplicate of mine #2 by url (defensive dedupe)
+                pr("me/a", 2, "me", "2024-03-01T00:00:00Z", vec![thread(false, Some("me"))])
+            ]}
+        })
+    }
+
+    #[test]
+    fn parses_three_sections_sorted_desc() {
+        let s = parse_snapshot(&fixture()).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.mine), vec![2, 3, 1]);
+        assert_eq!(nums(&s.review_requested), vec![11, 10]);
+        assert_eq!(nums(&s.with_threads), vec![2, 20]);
+        let p = &s.mine[0];
+        assert_eq!(p.repo, "me/a");
+        assert_eq!(p.title, "PR 2");
+        assert_eq!(p.url, "https://github.com/me/a/pull/2");
+        assert_eq!(p.author, "me");
+        assert!(p.is_draft);
+        assert_eq!(p.open_threads, 0);
+        assert_eq!(p.updated_at, 1_709_251_200);
+        assert_eq!(s.fetched_at, 0);
+    }
+
+    #[test]
+    fn r3a_counts_only_unresolved_threads() {
+        let s = parse_snapshot(&fixture()).unwrap();
+        let p2 = s.with_threads.iter().find(|p| p.number == 2).unwrap();
+        assert_eq!(p2.open_threads, 2); // any author, resolved excluded
+        assert!(s.with_threads.iter().all(|p| p.number != 3)); // only resolved
+        assert!(s.with_threads.iter().all(|p| p.number != 1)); // no threads
+    }
+
+    #[test]
+    fn r3b_counts_only_unresolved_threads_started_by_viewer() {
+        let s = parse_snapshot(&fixture()).unwrap();
+        let p20 = s.with_threads.iter().find(|p| p.number == 20).unwrap();
+        assert_eq!(p20.open_threads, 2);
+        assert!(s.with_threads.iter().all(|p| p.number != 21));
+    }
+
+    #[test]
+    fn with_threads_deduped_by_url() {
+        let s = parse_snapshot(&fixture()).unwrap();
+        let n = s.with_threads.iter().filter(|p| p.url.ends_with("me/a/pull/2")).count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn parse_snapshot_rejects_missing_sections() {
+        assert!(parse_snapshot(&json!({ "viewer": { "login": "me" } })).is_err());
+        assert!(parse_snapshot(&json!({})).is_err());
+    }
+
+    #[test]
+    fn filter_snapshot_keeps_selected_repos_only() {
+        let s = parse_snapshot(&fixture()).unwrap();
+        let repos: RepoSet = ["org/c".to_string()].into_iter().collect();
+        let f = filter_snapshot(s.clone(), &repos);
+        assert!(f.mine.is_empty());
+        assert_eq!(f.review_requested.len(), 1);
+        assert_eq!(f.with_threads.len(), 1);
+        assert_eq!(f.with_threads[0].number, 20);
+        assert_eq!(f.fetched_at, s.fetched_at);
+        assert_eq!(filter_snapshot(s, &RepoSet::new()), Snapshot::default());
+    }
+
+    #[test]
+    fn iso8601_conversion() {
+        assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601("2000-02-29T12:34:56Z"), Some(951_827_696));
+        assert_eq!(parse_iso8601("2024-03-01T00:00:00Z"), Some(1_709_251_200));
+        assert_eq!(parse_iso8601("2024-03-01T00:00:00.123Z"), Some(1_709_251_200));
+        assert_eq!(parse_iso8601("1969-12-31T23:59:59Z"), Some(-1));
+        assert_eq!(parse_iso8601("2024-13-01T00:00:00Z"), None);
+        assert_eq!(parse_iso8601("garbage"), None);
+        assert_eq!(parse_iso8601("2024-03-01T00:00:00+01:00"), None);
+    }
+
+    #[test]
+    fn repos_page_parsing() {
+        let d = json!({ "viewer": { "repositories": {
+            "pageInfo": { "hasNextPage": true, "endCursor": "abc" },
+            "nodes": [ { "nameWithOwner": "me/a", "isPrivate": true }, { "nameWithOwner": "org/b", "isPrivate": false } ]
+        }}});
+        let (r, next) = parse_repos_page(&d).unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(r[0].is_private);
+        assert_eq!(next.as_deref(), Some("abc"));
+        let d = json!({ "viewer": { "repositories": {
+            "pageInfo": { "hasNextPage": false, "endCursor": "zzz" }, "nodes": [] }}});
+        assert_eq!(parse_repos_page(&d).unwrap().1, None);
+    }
+
+    #[test]
+    fn errors_never_contain_token() {
+        let secret = "dummy-token-for-tests";
+        assert_eq!(token_from(None).unwrap_err(), MSG_NO_AUTH);
+        assert_eq!(token_from(Some("  ".into())).unwrap_err(), MSG_NO_AUTH);
+        assert_eq!(token_from(Some(format!(" {secret}\n"))).unwrap(), secret);
+        for (st, rl) in [(401, false), (403, true), (403, false), (429, false), (500, false), (404, false)] {
+            assert!(!status_error(st, rl, "").contains(secret));
+        }
+        assert_eq!(status_error(401, false, ""), MSG_BAD_TOKEN);
+        assert_eq!(status_error(403, false, "API rate limit exceeded"), MSG_RATE_LIMIT);
+        assert_eq!(status_error(429, false, ""), MSG_RATE_LIMIT);
+    }
+
+    #[test]
+    fn graphql_errors_mapped() {
+        let e = extract_data(json!({ "errors": [ { "type": "RATE_LIMITED", "message": "x" } ] })).unwrap_err();
+        assert_eq!(e, MSG_RATE_LIMIT);
+        let e = extract_data(json!({ "data": null, "errors": [ { "message": "Bad field" } ] })).unwrap_err();
+        assert!(e.contains("Bad field"));
+        assert!(extract_data(json!({ "data": { "viewer": {} }, "errors": [ { "message": "SAML" } ] })).is_ok());
+    }
+
+    #[test]
+    fn queries_are_read_only() {
+        for q in [SNAPSHOT_QUERY, REPOS_QUERY] {
+            assert!(!q.to_lowercase().contains("mutation"));
+        }
+    }
+}

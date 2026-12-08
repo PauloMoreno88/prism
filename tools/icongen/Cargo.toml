@@ -1,0 +1,9 @@
+[package]
+name = "icongen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ico = "0.6.0"
+resvg = "0.51.0"
