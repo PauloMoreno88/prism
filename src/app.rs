@@ -8,6 +8,7 @@ use eframe::egui::{
     FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
@@ -32,6 +33,9 @@ const TAB_ACTIVE: Color32 = Color32::from_rgb(0xf7, 0x81, 0x66);
 const BTN_PRIMARY: Color32 = Color32::from_rgb(0x23, 0x86, 0x36);
 
 const SEMIBOLD: &str = "semibold";
+/// Group header height and reorder animation duration (s).
+const HEADER_H: f32 = 34.0;
+const ANIM: f32 = 0.16;
 const PAD_X: f32 = 14.0;
 
 fn semibold(size: f32) -> FontId {
@@ -43,6 +47,21 @@ enum Tab {
     Mine,
     Review,
     Threads,
+}
+
+/// A block of PRs inside a tab.
+struct Section<'a> {
+    items: &'a [PullRequest],
+    /// (title, hint) shown above the owner groups.
+    header: Option<(&'static str, &'static str)>,
+    /// Threads badge color; None hides the badge.
+    badge: Option<Color32>,
+}
+
+impl<'a> Section<'a> {
+    fn plain(items: &'a [PullRequest]) -> Self {
+        Self { items, header: None, badge: None }
+    }
 }
 
 struct Settings {
@@ -77,6 +96,13 @@ pub struct GhApp {
     /// Transient message (e.g. failure opening the browser) and its expiry (`input.time`).
     notice: Option<(String, f64)>,
 
+    /// Expanded owner groups per (tab, section) (session only; collapsed by default).
+    expanded: HashSet<(Tab, u8, String)>,
+    /// Owner group being held: (section, owner, pointer offset from the header top).
+    drag: Option<(u8, String, f32)>,
+    /// Group settling into its slot after a drop: (section, owner, until `input.time`).
+    settle: Option<(u8, String, f64)>,
+
     first_frame: bool,
     prev_focused: Option<bool>,
     prev_minimized: Option<bool>,
@@ -106,6 +132,9 @@ impl GhApp {
             repos_loading: false,
             repos_error: None,
             notice: None,
+            expanded: HashSet::new(),
+            drag: None,
+            settle: None,
             first_frame: true,
             prev_focused: None,
             prev_minimized: None,
@@ -230,7 +259,7 @@ impl GhApp {
         if self.settings.is_none() {
             ui.add_space(4.0);
             let counts = self.snapshot.as_ref().map(|s| {
-                [s.mine.len(), s.review_requested.len(), s.with_threads.len()]
+                [s.mine.len(), s.review_requested.len(), s.threads_on_mine.len() + s.threads_started.len()]
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
@@ -299,29 +328,180 @@ impl GhApp {
                 });
         }
 
-        let (items, show_threads, empty_hint) = match self.tab {
-            Tab::Mine => (&snap.mine, false, "Você não tem PRs abertos."),
-            Tab::Review => (&snap.review_requested, false, "Nenhuma revisão pendente."),
-            Tab::Threads => (&snap.with_threads, true, "Nenhum apontamento em aberto."),
+        // Sections of the current tab; only "Apontamentos" has two (with titled headers).
+        let sections: Vec<Section> = match self.tab {
+            Tab::Mine => vec![Section::plain(&snap.mine)],
+            Tab::Review => vec![Section::plain(&snap.review_requested)],
+            Tab::Threads => vec![
+                Section {
+                    items: &snap.threads_on_mine,
+                    header: Some(("Nos meus PRs", "aguardando você")),
+                    badge: Some(ATTENTION),
+                },
+                Section {
+                    items: &snap.threads_started,
+                    header: Some(("Que eu fiz", "aguardando o autor")),
+                    badge: Some(ACCENT),
+                },
+            ],
+        };
+        let empty_hint = match self.tab {
+            Tab::Mine => "Você não tem PRs abertos.",
+            Tab::Review => "Nenhuma revisão pendente.",
+            Tab::Threads => "Nenhum apontamento em aberto.",
         };
 
         let mut clicked: Option<String> = None;
-        if items.is_empty() {
+        let mut toggled: Option<(u8, String)> = None;
+        let mut drag_start: Option<(u8, String, f32)> = None;
+        // (section, new visible order, dropped owner) when a held group is released.
+        let mut dropped: Option<(u8, Vec<String>, String)> = None;
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer = ui.ctx().pointer_interact_pos();
+        let t_now = ui.input(|i| i.time);
+        if sections.iter().all(|s| s.items.is_empty()) {
             centered(ui, |ui| {
                 ui.label(RichText::new("Nada por aqui").size(14.0).color(TEXT));
                 ui.label(RichText::new(empty_hint).size(12.0).color(MUTED));
             });
         } else {
             let now = unix_now();
-            ScrollArea::vertical().id_salt(self.tab).auto_shrink([false, false]).show(ui, |ui| {
+            let tab = self.tab;
+            ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let n = items.len();
-                for (i, pr) in items.iter().enumerate() {
-                    if pr_row(ui, pr, show_threads, now, i + 1 < n).clicked() {
-                        clicked = Some(pr.url.clone());
+                for (si, sec) in sections.iter().enumerate() {
+                    if sec.items.is_empty() {
+                        continue;
+                    }
+                    if let (Some((title, hint)), Some(color)) = (sec.header, sec.badge) {
+                        section_header(ui, title, hint, sec.items.len(), color);
+                    }
+                    let si = si as u8;
+                    let mut groups = group_by_owner(sec.items, &snap.viewer, &self.config.group_order);
+                    let single = groups.len() == 1;
+                    let held = self.drag.as_ref().filter(|d| d.0 == si && !single);
+                    let settling = self.settle.as_ref().filter(|s| s.0 == si && t_now < s.2 && !single);
+                    // The lifted group: held under the pointer, or gliding into its slot after the drop.
+                    let lifted = held.map(|d| d.1.as_str()).or(settling.map(|s| s.1.as_str()));
+                    // While reordering, groups show collapsed so every slot has the same height.
+                    let reordering = lifted.is_some();
+                    let groups_top = ui.cursor().top();
+                    let ctx = ui.ctx().clone();
+
+                    // Live preview: move the held group to the slot under the pointer.
+                    if let (Some((_, owner, grab_dy)), Some(pos)) = (held, pointer)
+                        && let Some(from) = groups.iter().position(|(o, _)| o == owner)
+                    {
+                        let g = groups.remove(from);
+                        let slot = ((pos.y - grab_dy - groups_top) / HEADER_H + 0.5).floor().max(0.0) as usize;
+                        groups.insert(slot.min(groups.len()), g);
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                        if released {
+                            dropped = Some((si, groups.iter().map(|(o, _)| o.clone()).collect(), owner.clone()));
+                        }
+                    }
+
+                    let mut ghost: Option<(Rect, &str, usize)> = None;
+                    for (owner, prs) in &groups {
+                        let label =
+                            if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios" } else { owner.as_str() };
+                        let open = single || self.expanded.contains(&(tab, si, owner.clone()));
+                        let sense = if single { Sense::click() } else { Sense::click_and_drag() };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
+
+                        // Slide to the new position (relative to the content, so scrolling is not animated).
+                        let rel = rect.top() - groups_top;
+                        let id = ui.scope_id().with(("group", tab, si, owner.as_str()));
+                        let shown = ctx.animate_value_with_time(id, rel, if reordering { ANIM } else { 0.0 });
+                        let at = rect.translate(vec2(0.0, shown - rel));
+
+                        if lifted == Some(owner.as_str()) {
+                            // Empty slot where the lifted group will land.
+                            let s = rect.shrink2(vec2(6.0, 3.0));
+                            ui.painter().rect_filled(s, 6, ACCENT.gamma_multiply(0.06));
+                            ui.painter().rect_stroke(s, 6, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
+                            ghost = Some((rect, label, prs.len()));
+                        } else if ui.is_rect_visible(at) {
+                            let hover = resp.hovered() && !reordering;
+                            let style = HeaderStyle {
+                                open: open && !reordering,
+                                grip: hover && !single,
+                                bg: hover.then_some(SURFACE),
+                                divider: true,
+                            };
+                            paint_group_header(ui.painter(), at, label, prs.len(), style);
+                        }
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() && !single {
+                            toggled = Some((si, owner.clone()));
+                        }
+                        if resp.drag_started() && !single {
+                            let dy = pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
+                            drag_start = Some((si, owner.clone(), dy));
+                        }
+                        if open && !reordering {
+                            for pr in prs {
+                                if pr_row(ui, pr, sec.badge, now, true).clicked() {
+                                    clicked = Some(pr.url.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // Lifted card on top: follows the pointer while held, then glides into its slot.
+                    if let Some((slot, label, count)) = ghost {
+                        let holding = held.is_some() && !released;
+                        let max_y = (groups.len() as f32 - 1.0) * HEADER_H;
+                        let target = match (held, pointer) {
+                            (Some((_, _, dy)), Some(pos)) if holding => (pos.y - dy - groups_top).clamp(0.0, max_y),
+                            _ => slot.top() - groups_top,
+                        };
+                        let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", tab, si)), target, if holding { 0.0 } else { ANIM });
+                        let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", tab, si)), holding, 0.12);
+                        let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
+                            .shrink2(vec2(6.0 - 4.0 * lift, 0.0));
+                        let p = ui.painter();
+                        let shadow = egui::Shadow {
+                            offset: [0, (2.0 + 4.0 * lift) as i8],
+                            blur: (6.0 + 14.0 * lift) as u8,
+                            spread: 0,
+                            color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
+                        };
+                        p.add(shadow.as_shape(card, 6));
+                        p.rect_filled(card, 6, SURFACE);
+                        p.rect_stroke(card, 6, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
+                        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false };
+                        paint_group_header(p, card, label, count, style);
                     }
                 }
             });
+        }
+        if drag_start.is_some() {
+            self.drag = drag_start;
+        } else if released {
+            self.drag = None;
+        }
+        match &self.settle {
+            Some(s) if t_now >= s.2 => self.settle = None,
+            // One more frame when the glide ends, to restore expanded groups.
+            Some(s) => ui.ctx().request_repaint_after(Duration::from_secs_f64(s.2 - t_now)),
+            None => {}
+        }
+        if let Some((si, visible, owner)) = dropped {
+            self.settle = Some((si, owner, t_now + ANIM as f64 + 0.05));
+            let order = crate::config::merge_order(&self.config.group_order, &visible);
+            if order != self.config.group_order {
+                self.config.group_order = order;
+                if let Err(e) = self.config.save() {
+                    self.notice = Some((e, ui.input(|i| i.time) + 5.0));
+                }
+            }
+        }
+        if let Some((si, owner)) = toggled {
+            let key = (self.tab, si, owner);
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
         }
 
         if retry {
@@ -776,7 +956,7 @@ fn repo_checkbox(ui: &mut Ui, on: &mut bool, name: &str) {
 }
 
 /// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), optional threads badge.
-fn pr_row(ui: &mut Ui, pr: &PullRequest, show_threads: bool, now: i64, separator: bool) -> egui::Response {
+fn pr_row(ui: &mut Ui, pr: &PullRequest, badge: Option<Color32>, now: i64, separator: bool) -> egui::Response {
     let p = ui.painter().clone();
     let width = ui.available_width();
     let (pad_y, dot_col) = (10.0, 16.0);
@@ -785,11 +965,13 @@ fn pr_row(ui: &mut Ui, pr: &PullRequest, show_threads: bool, now: i64, separator
 
     let time_g = p.layout_no_wrap(relative_time(now, pr.updated_at), small.clone(), MUTED);
     let meta_w = (width - text_x - PAD_X - time_g.size().x - 8.0).max(20.0);
-    let meta_g = p.layout_job(elided_job(format!("{} #{}", pr.repo, pr.number), small, MUTED, meta_w, 1));
+    // The owner is shown by the group header; keep only the repo name here.
+    let repo = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(_, r)| r);
+    let meta_g = p.layout_job(elided_job(format!("{repo} #{}", pr.number), small, MUTED, meta_w, 1));
     let title_w = (width - text_x - PAD_X).max(20.0);
     let title_g = p.layout_job(elided_job(pr.title.clone(), FontId::proportional(14.0), TEXT, title_w, 2));
-    let badge_g = (show_threads && pr.open_threads > 0)
-        .then(|| p.layout_no_wrap(threads_label(pr.open_threads), FontId::proportional(11.5), ATTENTION));
+    let badge = badge.filter(|_| pr.open_threads > 0);
+    let badge_g = badge.map(|c| p.layout_no_wrap(threads_label(pr.open_threads), FontId::proportional(11.5), c));
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
     let badge_h = badge_g.as_ref().map_or(0.0, |g| g.size().y + 4.0 + 6.0);
@@ -814,12 +996,12 @@ fn pr_row(ui: &mut Ui, pr: &PullRequest, show_threads: bool, now: i64, separator
     p.galley(pos2(rect.left() + text_x, y), title_g, TEXT);
     y += title_h;
 
-    if let Some(g) = badge_g {
+    if let (Some(g), Some(c)) = (badge_g, badge) {
         y += 6.0;
         let pill = Rect::from_min_size(pos2(rect.left() + text_x, y), g.size() + vec2(14.0, 4.0));
-        p.rect_filled(pill, 10, Color32::from_rgba_unmultiplied(0xd2, 0x99, 0x22, 26));
-        p.rect_stroke(pill, 10, Stroke::new(1.0, ATTENTION.gamma_multiply(0.6)), StrokeKind::Inside);
-        p.galley(pill.min + vec2(7.0, 2.0), g, ATTENTION);
+        p.rect_filled(pill, 10, c.gamma_multiply(0.1));
+        p.rect_stroke(pill, 10, Stroke::new(1.0, c.gamma_multiply(0.6)), StrokeKind::Inside);
+        p.galley(pill.min + vec2(7.0, 2.0), g, c);
     }
 
     if separator {
@@ -827,6 +1009,99 @@ fn pr_row(ui: &mut Ui, pr: &PullRequest, show_threads: bool, now: i64, separator
     }
     let tooltip = if pr.is_draft { format!("{} (rascunho)", pr.title) } else { pr.title.clone() };
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(tooltip)
+}
+
+/// Section title inside a tab: colored accent bar + title + hint + count.
+fn section_header(ui: &mut Ui, title: &str, hint: &str, count: usize, color: Color32) {
+    let p = ui.painter().clone();
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    p.rect_filled(rect, 0, color.gamma_multiply(0.08));
+    let bar = Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height()));
+    p.rect_filled(bar, 0, color);
+
+    let title_g = p.layout_no_wrap(format!("{title} · {count}"), semibold(12.0), color);
+    let x = rect.left() + PAD_X;
+    let cy = rect.center().y;
+    let title_w = title_g.size().x;
+    p.galley(pos2(x, cy - title_g.size().y / 2.0), title_g, color);
+    let hint_g = p.layout_no_wrap(hint.to_owned(), FontId::proportional(11.5), MUTED);
+    p.galley(pos2(x + title_w + 8.0, cy - hint_g.size().y / 2.0), hint_g, MUTED);
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+}
+
+struct HeaderStyle {
+    open: bool,
+    /// Show the drag grip.
+    grip: bool,
+    bg: Option<Color32>,
+    /// Bottom divider line (off for the floating card).
+    divider: bool,
+}
+
+/// Paints a collapsible owner header (chevron + name + count pill) into `rect`.
+fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, style: HeaderStyle) {
+    let HeaderStyle { open, grip, bg, divider } = style;
+    let width = rect.width();
+    if let Some(bg) = bg {
+        p.rect_filled(rect, 0, bg);
+    }
+    // Grip (2×3 dots): hints that the group can be dragged.
+    if grip {
+        let gx = rect.right() - 6.0;
+        for row in -1..=1 {
+            for col in 0..2 {
+                let c = pos2(gx - col as f32 * 4.0, rect.center().y + row as f32 * 4.0);
+                p.circle_filled(c, 1.1, MUTED);
+            }
+        }
+    }
+    let c = pos2(rect.left() + PAD_X + 4.0, rect.center().y);
+    let tri = if open {
+        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
+    } else {
+        vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
+    };
+    p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
+
+    let count_g = p.layout_no_wrap(count.to_string(), FontId::proportional(11.5), TEXT);
+    let pill_w = (count_g.size().x + 12.0).max(20.0);
+    let name_w = (width - PAD_X - 16.0 - PAD_X - pill_w - 8.0).max(20.0);
+    let name_g = p.layout_job(elided_job(label.to_owned(), semibold(13.0), TEXT, name_w, 1));
+    p.galley(pos2(rect.left() + PAD_X + 16.0, rect.center().y - name_g.size().y / 2.0), name_g, TEXT);
+    let pill = Rect::from_center_size(pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y), vec2(pill_w, 18.0));
+    p.rect_filled(pill, 9, BORDER);
+    p.galley(pill.center() - count_g.size() / 2.0, count_g, TEXT);
+    if divider {
+        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+    }
+}
+
+/// Groups PRs by repo owner. Owners in `order` (user-dragged, lowercase) come first in
+/// that order; the rest follow with the viewer's own repos first, then A–Z.
+/// Order inside each group is preserved (most recently updated first).
+fn group_by_owner<'a>(
+    items: &'a [PullRequest],
+    viewer: &str,
+    order: &[String],
+) -> Vec<(String, Vec<&'a PullRequest>)> {
+    let mut groups: Vec<(String, Vec<&PullRequest>)> = Vec::new();
+    for pr in items {
+        let owner = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(o, _)| o);
+        match groups.iter_mut().find(|(o, _)| o.eq_ignore_ascii_case(owner)) {
+            Some((_, v)) => v.push(pr),
+            None => groups.push((owner.to_owned(), vec![pr])),
+        }
+    }
+    groups.sort_by_key(|(o, _)| {
+        let lc = o.to_lowercase();
+        let pos = order.iter().position(|x| *x == lc).unwrap_or(usize::MAX);
+        (pos, !o.eq_ignore_ascii_case(viewer), lc)
+    });
+    groups
 }
 
 fn elided_job(text: String, font: FontId, color: Color32, max_width: f32, max_rows: usize) -> LayoutJob {
@@ -957,6 +1232,34 @@ mod tests {
     fn threads_plural() {
         assert_eq!(threads_label(1), "1 thread");
         assert_eq!(threads_label(3), "3 threads");
+    }
+
+    #[test]
+    fn groups_viewer_first_then_owners_alphabetically() {
+        let pr = |repo: &str, n: u64| PullRequest {
+            repo: repo.into(),
+            number: n,
+            title: String::new(),
+            url: String::new(),
+            author: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            is_draft: false,
+            open_threads: 0,
+        };
+        let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5)];
+        let g = group_by_owner(&items, "me", &[]);
+        let owners: Vec<&str> = g.iter().map(|(o, _)| o.as_str()).collect();
+        // GitHub logins are case-insensitive: "Me" and "me" are the same (viewer) group, first.
+        assert_eq!(owners, ["Me", "acme", "zeta"]);
+        let nums = |i: usize| g[i].1.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(0), [2, 5]);
+        assert_eq!(nums(2), [1, 4], "order inside a group is preserved");
+
+        // Saved (dragged) order wins; unknown owners follow the default rule.
+        let g = group_by_owner(&items, "me", &["zeta".to_string()]);
+        let owners: Vec<&str> = g.iter().map(|(o, _)| o.as_str()).collect();
+        assert_eq!(owners, ["zeta", "Me", "acme"]);
     }
 
     #[test]

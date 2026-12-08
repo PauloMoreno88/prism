@@ -16,7 +16,9 @@ Prism is a tiny native Windows app that lives on your taskbar. Click its icon an
 |---|---|
 | **Mine** | Your open pull requests |
 | **Review** | Pull requests where your review was requested |
-| **Threads** | Your PRs with unresolved review threads, and other people's PRs with unresolved threads you started |
+| **Threads** | Two sections: **on my PRs** (unresolved threads others left on your PRs) and **started by me** (unresolved threads you opened on other people's PRs) |
+
+Inside each tab, PRs are grouped by organization/owner (your own repos first). Groups start collapsed; click to expand, and drag a group header to reorder — the order is saved and shared by all tabs.
 
 Click a PR to open it in your browser. Click outside the panel (or press `Esc`) and it tucks back into the taskbar.
 
@@ -64,7 +66,8 @@ Settings are stored in `%APPDATA%\Prism\config.json`:
 ```json
 {
   "repos": ["owner/repo"],
-  "refresh_minutes": 5
+  "refresh_minutes": 5,
+  "group_order": ["my-org", "me"]
 }
 ```
 

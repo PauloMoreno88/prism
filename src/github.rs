@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const GRAPHQL_URL: &str = "https://api.github.com/graphql";
-const MSG_NO_AUTH: &str = "GitHub CLI nÃ£o autenticado. Rode `gh auth login`.";
-const MSG_BAD_TOKEN: &str = "Token invÃ¡lido. Rode `gh auth login`.";
-const MSG_RATE_LIMIT: &str = "Limite de requisiÃ§Ãµes do GitHub atingido. Tente novamente mais tarde.";
+const MSG_NO_AUTH: &str = "GitHub CLI não autenticado. Rode `gh auth login`.";
+const MSG_BAD_TOKEN: &str = "Token inválido. Rode `gh auth login`.";
+const MSG_RATE_LIMIT: &str = "Limite de requisições do GitHub atingido. Tente novamente mais tarde.";
 const MAX_REPO_PAGES: usize = 20;
 
 /// Runs `gh auth token` (no console window); falls back to env GITHUB_TOKEN.
@@ -117,7 +117,7 @@ impl Client {
         let body: Value = resp
             .body_mut()
             .read_json()
-            .map_err(|_| "Resposta invÃ¡lida do GitHub.".to_string())?;
+            .map_err(|_| "Resposta inválida do GitHub.".to_string())?;
         extract_data(body)
     }
 }
@@ -130,8 +130,10 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
     Snapshot {
         mine: keep(s.mine),
         review_requested: keep(s.review_requested),
-        with_threads: keep(s.with_threads),
+        threads_on_mine: keep(s.threads_on_mine),
+        threads_started: keep(s.threads_started),
         fetched_at: s.fetched_at,
+        viewer: s.viewer,
     }
 }
 
@@ -153,7 +155,7 @@ query {
   }
 }
 fragment Pr on PullRequest {
-  number title url isDraft updatedAt
+  number title url isDraft createdAt updatedAt
   author { login }
   repository { nameWithOwner }
 }
@@ -187,7 +189,7 @@ fn net_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(_) => "Tempo esgotado ao contatar o GitHub.".to_string(),
         ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
-            "Sem conexÃ£o com o GitHub.".to_string()
+            "Sem conexão com o GitHub.".to_string()
         }
         _ => "Falha de rede ao contatar o GitHub.".to_string(),
     }
@@ -201,7 +203,7 @@ fn status_error(status: u16, rate_exhausted: bool, body: &str) -> String {
             MSG_RATE_LIMIT.to_string()
         }
         403 => "Acesso negado pelo GitHub (HTTP 403).".to_string(),
-        s if s >= 500 => format!("GitHub indisponÃ­vel (HTTP {s})."),
+        s if s >= 500 => format!("GitHub indisponível (HTTP {s})."),
         s => format!("Erro do GitHub (HTTP {s})."),
     }
 }
@@ -226,7 +228,7 @@ fn graphql_error(body: &Value) -> String {
             let m: String = m.chars().take(160).collect();
             format!("Erro na consulta ao GitHub: {m}")
         }
-        None => "Resposta invÃ¡lida do GitHub.".to_string(),
+        None => "Resposta inválida do GitHub.".to_string(),
     }
 }
 
@@ -239,23 +241,23 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
     let viewer = data
         .pointer("/viewer/login")
         .and_then(Value::as_str)
-        .ok_or("Resposta invÃ¡lida do GitHub (viewer).")?;
+        .ok_or("Resposta inválida do GitHub (viewer).")?;
 
     let nodes = |alias: &str| -> Result<&Vec<Value>, String> {
         data.get(alias)
             .and_then(|s| s.get("nodes"))
             .and_then(Value::as_array)
-            .ok_or_else(|| format!("Resposta invÃ¡lida do GitHub ({alias})."))
+            .ok_or_else(|| format!("Resposta inválida do GitHub ({alias})."))
     };
 
     let mut mine = Vec::new();
-    let mut with_threads = Vec::new();
+    let mut threads_on_mine = Vec::new();
     for n in nodes("mine")? {
         if let Some(pr) = parse_pr(n) {
             // R3a: user's PR with any unresolved thread.
             let open = count_threads(n, |_| true);
             if open > 0 {
-                with_threads.push(PullRequest { open_threads: open, ..pr.clone() });
+                threads_on_mine.push(PullRequest { open_threads: open, ..pr.clone() });
             }
             mine.push(pr);
         }
@@ -264,22 +266,31 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
     let review_requested: Vec<PullRequest> =
         nodes("review")?.iter().filter_map(parse_pr).collect();
 
+    let mut threads_started = Vec::new();
     for n in nodes("reviewed")? {
         if let Some(pr) = parse_pr(n) {
             // R3b: unresolved threads started by the viewer on someone else's PR.
             let open = count_threads(n, |starter| starter == Some(viewer));
             if open > 0 && pr.author != viewer {
-                with_threads.push(PullRequest { open_threads: open, ..pr });
+                threads_started.push(PullRequest { open_threads: open, ..pr });
             }
         }
     }
 
     let mut seen = HashSet::new();
-    with_threads.retain(|p| seen.insert(p.url.clone()));
+    threads_started.retain(|p| seen.insert(p.url.clone()));
 
-    let mut s = Snapshot { mine, review_requested, with_threads, fetched_at: 0 };
-    for v in [&mut s.mine, &mut s.review_requested, &mut s.with_threads] {
-        v.sort_by_key(|p| std::cmp::Reverse(p.updated_at));
+    let mut s = Snapshot {
+        mine,
+        review_requested,
+        threads_on_mine,
+        threads_started,
+        fetched_at: 0,
+        viewer: viewer.to_string(),
+    };
+    for v in [&mut s.mine, &mut s.review_requested, &mut s.threads_on_mine, &mut s.threads_started] {
+        // Ready for review before drafts; newest opened first within each.
+        v.sort_by_key(|p| (p.is_draft, std::cmp::Reverse(p.created_at)));
     }
     Ok(s)
 }
@@ -310,6 +321,7 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
         title: s("/title").unwrap_or_default().to_string(),
         url: s("/url")?.to_string(),
         author: s("/author/login").unwrap_or("ghost").to_string(),
+        created_at: s("/createdAt").and_then(parse_iso8601).unwrap_or(0),
         updated_at: s("/updatedAt").and_then(parse_iso8601).unwrap_or(0),
         is_draft: n.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         open_threads: 0,
@@ -320,7 +332,7 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
 pub fn parse_repos_page(data: &Value) -> Result<(Vec<RepoInfo>, Option<String>), String> {
     let r = data
         .pointer("/viewer/repositories")
-        .ok_or("Resposta invÃ¡lida do GitHub (repositories).")?;
+        .ok_or("Resposta inválida do GitHub (repositories).")?;
     let repos = r
         .get("nodes")
         .and_then(Value::as_array)
@@ -403,6 +415,7 @@ mod tests {
             "title": format!("PR {n}"),
             "url": format!("https://github.com/{repo}/pull/{n}"),
             "isDraft": n.is_multiple_of(2),
+            "createdAt": updated,
             "updatedAt": updated,
             "author": { "login": author },
             "repository": { "nameWithOwner": repo },
@@ -439,13 +452,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_three_sections_sorted_desc() {
+    fn parses_three_sections_ready_first_newest_first() {
         let s = parse_snapshot(&fixture()).unwrap();
         let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
-        assert_eq!(nums(&s.mine), vec![2, 3, 1]);
+        // ready (odd) first, newest opened first; drafts (even) last
+        assert_eq!(nums(&s.mine), vec![3, 1, 2]);
         assert_eq!(nums(&s.review_requested), vec![11, 10]);
-        assert_eq!(nums(&s.with_threads), vec![2, 20]);
-        let p = &s.mine[0];
+        assert_eq!(nums(&s.threads_on_mine), vec![2]);
+        assert_eq!(nums(&s.threads_started), vec![20]);
+        let p = &s.mine[2];
         assert_eq!(p.repo, "me/a");
         assert_eq!(p.title, "PR 2");
         assert_eq!(p.url, "https://github.com/me/a/pull/2");
@@ -459,24 +474,25 @@ mod tests {
     #[test]
     fn r3a_counts_only_unresolved_threads() {
         let s = parse_snapshot(&fixture()).unwrap();
-        let p2 = s.with_threads.iter().find(|p| p.number == 2).unwrap();
+        let p2 = s.threads_on_mine.iter().find(|p| p.number == 2).unwrap();
         assert_eq!(p2.open_threads, 2); // any author, resolved excluded
-        assert!(s.with_threads.iter().all(|p| p.number != 3)); // only resolved
-        assert!(s.with_threads.iter().all(|p| p.number != 1)); // no threads
+        assert!(s.threads_on_mine.iter().all(|p| p.number != 3)); // only resolved
+        assert!(s.threads_on_mine.iter().all(|p| p.number != 1)); // no threads
     }
 
     #[test]
     fn r3b_counts_only_unresolved_threads_started_by_viewer() {
         let s = parse_snapshot(&fixture()).unwrap();
-        let p20 = s.with_threads.iter().find(|p| p.number == 20).unwrap();
+        let p20 = s.threads_started.iter().find(|p| p.number == 20).unwrap();
         assert_eq!(p20.open_threads, 2);
-        assert!(s.with_threads.iter().all(|p| p.number != 21));
+        assert!(s.threads_started.iter().all(|p| p.number != 21));
     }
 
     #[test]
-    fn with_threads_deduped_by_url() {
+    fn own_prs_never_listed_as_threads_started() {
         let s = parse_snapshot(&fixture()).unwrap();
-        let n = s.with_threads.iter().filter(|p| p.url.ends_with("me/a/pull/2")).count();
+        assert!(s.threads_started.iter().all(|p| p.author != "me"));
+        let n = s.threads_on_mine.iter().filter(|p| p.url.ends_with("me/a/pull/2")).count();
         assert_eq!(n, 1);
     }
 
@@ -493,10 +509,15 @@ mod tests {
         let f = filter_snapshot(s.clone(), &repos);
         assert!(f.mine.is_empty());
         assert_eq!(f.review_requested.len(), 1);
-        assert_eq!(f.with_threads.len(), 1);
-        assert_eq!(f.with_threads[0].number, 20);
+        assert!(f.threads_on_mine.is_empty());
+        assert_eq!(f.threads_started.len(), 1);
+        assert_eq!(f.threads_started[0].number, 20);
         assert_eq!(f.fetched_at, s.fetched_at);
-        assert_eq!(filter_snapshot(s, &RepoSet::new()), Snapshot::default());
+        assert_eq!(f.viewer, "me");
+        assert_eq!(
+            filter_snapshot(s, &RepoSet::new()),
+            Snapshot { viewer: "me".into(), ..Snapshot::default() }
+        );
     }
 
     #[test]

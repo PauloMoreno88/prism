@@ -10,6 +10,8 @@ pub struct PullRequest {
     pub title: String,
     pub url: String,
     pub author: String,
+    /// Unix seconds (UTC) when the PR was opened.
+    pub created_at: i64,
     /// Unix seconds (UTC) of the PR's last update.
     pub updated_at: i64,
     pub is_draft: bool,
@@ -23,10 +25,14 @@ pub struct Snapshot {
     pub mine: Vec<PullRequest>,
     /// R2: open PRs with review requested from the user.
     pub review_requested: Vec<PullRequest>,
-    /// R3a + R3b: PRs with unresolved threads (on user's PRs, or started by the user on others').
-    pub with_threads: Vec<PullRequest>,
+    /// R3a: the user's PRs with unresolved review threads (any author).
+    pub threads_on_mine: Vec<PullRequest>,
+    /// R3b: other people's PRs with unresolved threads started by the user.
+    pub threads_started: Vec<PullRequest>,
     /// Unix seconds when fetched.
     pub fetched_at: i64,
+    /// Login of the authenticated user (repos owned by it are grouped as "mine").
+    pub viewer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

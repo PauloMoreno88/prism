@@ -10,12 +10,22 @@ pub struct Config {
     /// Selected repos, "owner/name".
     pub repos: RepoSet,
     pub refresh_minutes: u64,
+    /// Owner groups order set by dragging (lowercase logins), shared by all tabs.
+    pub group_order: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { repos: RepoSet::new(), refresh_minutes: 5 }
+        Self { repos: RepoSet::new(), refresh_minutes: 5, group_order: Vec::new() }
     }
+}
+
+/// New persisted order after a drag: the visible owners in their new order first,
+/// then the other previously known owners (lowercase logins).
+pub fn merge_order(saved: &[String], visible: &[String]) -> Vec<String> {
+    let vis: Vec<String> = visible.iter().map(|s| s.to_lowercase()).collect();
+    let rest = saved.iter().map(|s| s.to_lowercase()).filter(|o| !vis.contains(o));
+    vis.iter().cloned().chain(rest).collect()
 }
 
 fn app_data_path(app: &str) -> Option<PathBuf> {
@@ -84,6 +94,14 @@ mod tests {
         assert_eq!(Config::load_from(&path).refresh_minutes, 5);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_order_keeps_hidden_owners() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(merge_order(&[], &s(&["Ten", "me"])), s(&["ten", "me"]));
+        // owners not visible now keep their place after the visible ones
+        assert_eq!(merge_order(&s(&["zeta", "ACME"]), &s(&["me", "acme"])), s(&["me", "acme", "zeta"]));
     }
 
     #[test]
