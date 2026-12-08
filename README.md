@@ -100,3 +100,7 @@ cargo run --release -- ..\..\assets\prism.svg ..\..\assets\icons
 
 - The UI text is currently in Brazilian Portuguese.
 - See [docs/SPEC.md](docs/SPEC.md) for requirements, security notes and the roadmap.
+
+## License
+
+[MIT](LICENSE)
