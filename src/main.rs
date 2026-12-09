@@ -20,6 +20,8 @@ fn main() -> eframe::Result {
         return Ok(());
     };
 
+    // The taskbar button that launched us: captured now, before the mouse moves away.
+    let anchor = platform::cursor_pos();
     let config = config::Config::load();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -47,7 +49,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             worker::spawn(config.clone(), cmd_rx, ev_tx, move || ctx.request_repaint());
-            Ok(Box::new(app::GhApp::new(cc, config, cmd_tx, ev_rx)))
+            Ok(Box::new(app::GhApp::new(cc, config, cmd_tx, ev_rx, anchor)))
         }),
     )
 }

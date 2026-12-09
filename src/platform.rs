@@ -193,6 +193,33 @@ pub fn strip_caption(hwnd: isize) {
     let _ = hwnd;
 }
 
+/// Moves our window next to `cursor` (see [`panel_position`]), in physical pixels and using
+/// the window's real size, so a DPI change while it moves cannot skew the result.
+/// Returns false when it could not (no geometry); the caller may fall back to egui.
+pub fn place_window(hwnd: isize, cursor: (i32, i32)) -> bool {
+    #[cfg(windows)]
+    // SAFETY: `hwnd` is our own window, given by eframe; `r` is a writable RECT.
+    unsafe {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        let Some(work) = work_area_at(cursor.0, cursor.1) else { return false };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut r) == 0 || r.right <= r.left || r.bottom <= r.top {
+            return false;
+        }
+        let (x, y) = panel_position(cursor, work, (r.right - r.left, r.bottom - r.top));
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, cursor);
+        false
+    }
+}
+
 /// Acrylic blur behind the window through `SetWindowCompositionAttribute` (accent policy).
 /// Unlike the DWM system backdrop, it needs no window frame, so it works on our caption-less
 /// window; Windows 11's corner rounding clips it. The app paints its own tint on top.

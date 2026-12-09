@@ -2,7 +2,7 @@
 //!
 //! The token is never stored beyond a `Client` and never placed in an error message (S2).
 
-use crate::model::{PullRequest, RepoInfo, RepoSet, Snapshot};
+use crate::model::{Decision, PullRequest, RepoInfo, RepoSet, Snapshot};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -162,7 +162,7 @@ const SNAPSHOT_QUERY: &str = r#"
 query {
   viewer { login }
   mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
-    nodes { ...PrThreads }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable } }
   }
   review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
     nodes { ...Pr }
@@ -342,6 +342,12 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
         updated_at: s("/updatedAt").and_then(parse_iso8601).unwrap_or(0),
         is_draft: n.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         open_threads: 0,
+        decision: match s("/reviewDecision") {
+            Some("APPROVED") => Decision::Approved,
+            Some("CHANGES_REQUESTED") => Decision::ChangesRequested,
+            _ => Decision::Pending,
+        },
+        conflict: s("/mergeable") == Some("CONFLICTING"),
     })
 }
 
@@ -479,6 +485,28 @@ mod tests {
                 pr("me/a", 2, "me", "2024-03-01T00:00:00Z", vec![thread(false, Some("me"))])
             ]}
         })
+    }
+
+    #[test]
+    fn review_decision_and_conflict_parsed() {
+        let mut a = pr("me/a", 1, "me", "2024-01-01T00:00:00Z", vec![]);
+        a["reviewDecision"] = json!("APPROVED");
+        a["mergeable"] = json!("CONFLICTING");
+        let p = parse_pr(&a).unwrap();
+        assert_eq!((p.decision, p.conflict), (Decision::Approved, true));
+
+        let mut b = a.clone();
+        b["reviewDecision"] = json!("CHANGES_REQUESTED");
+        b["mergeable"] = json!("UNKNOWN");
+        let p = parse_pr(&b).unwrap();
+        assert_eq!((p.decision, p.conflict), (Decision::ChangesRequested, false));
+
+        for d in [json!("REVIEW_REQUIRED"), Value::Null] {
+            b["reviewDecision"] = d;
+            assert_eq!(parse_pr(&b).unwrap().decision, Decision::Pending);
+        }
+        let p = parse_pr(&pr("me/a", 1, "me", "2024-01-01T00:00:00Z", vec![])).unwrap();
+        assert_eq!((p.decision, p.conflict), (Decision::Pending, false));
     }
 
     #[test]

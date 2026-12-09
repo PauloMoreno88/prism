@@ -100,6 +100,8 @@ pub fn pr_from_url(url: &str) -> Option<PullRequest> {
         updated_at: 0,
         is_draft: false,
         open_threads: 0,
+        decision: Default::default(),
+        conflict: false,
     })
 }
 
@@ -312,6 +314,8 @@ mod tests {
             updated_at: 0,
             is_draft: false,
             open_threads: 0,
+            decision: Default::default(),
+            conflict: false,
         }
     }
 

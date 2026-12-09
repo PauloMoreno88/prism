@@ -1,7 +1,7 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
 use crate::config::Config;
-use crate::model::{Command, Event, PullRequest, RepoInfo, Snapshot};
+use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
 use crate::review::{self, Agent};
 use eframe::egui::{
@@ -147,6 +147,11 @@ pub struct GhApp {
     /// Prism logo shown in the header.
     logo: egui::TextureHandle,
 
+    /// Where the panel was last opened from (cursor on the taskbar button), physical px.
+    anchor: Option<(i32, i32)>,
+    /// Scale the panel was placed at; a change (window moved to another DPI) re-places it.
+    placed_ppp: f32,
+
     first_frame: bool,
     prev_focused: Option<bool>,
     prev_minimized: Option<bool>,
@@ -158,6 +163,7 @@ impl GhApp {
         config: Config,
         cmd_tx: Sender<Command>,
         ev_rx: Receiver<Event>,
+        anchor: Option<(i32, i32)>,
     ) -> Self {
         setup_style(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
@@ -195,6 +201,8 @@ impl GhApp {
                 egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icons/icon_64.rgba")),
                 egui::TextureOptions::LINEAR,
             ),
+            anchor,
+            placed_ppp: 0.0,
             first_frame: true,
             prev_focused: None,
             prev_minimized: None,
@@ -409,14 +417,21 @@ impl GhApp {
         }
     }
 
-    /// Place the panel near the cursor (the taskbar icon), inside the work area.
-    fn reposition(&self, ctx: &egui::Context) {
-        let Some(cursor) = platform::cursor_pos() else { return };
-        let Some(work) = platform::work_area_at(cursor.0, cursor.1) else { return };
+    /// Place the panel near `anchor` (the taskbar button that opened it), inside the work area.
+    fn reposition(&mut self, ctx: &egui::Context, anchor: Option<(i32, i32)>) {
+        if anchor.is_some() {
+            self.anchor = anchor;
+        }
+        let Some(cursor) = self.anchor.or_else(platform::cursor_pos) else { return };
         let ppp = ctx.pixels_per_point();
         if !(ppp.is_finite() && ppp > 0.0) {
             return;
         }
+        self.placed_ppp = ppp;
+        if self.hwnd.is_some_and(|h| platform::place_window(h, cursor)) {
+            return;
+        }
+        let Some(work) = platform::work_area_at(cursor.0, cursor.1) else { return };
         let size = ((PANEL_SIZE[0] * ppp).round() as i32, (PANEL_SIZE[1] * ppp).round() as i32);
         let (x, y) = platform::panel_position(cursor, work, size);
         // egui-winit multiplies OuterPosition by pixels_per_point -> send logical points.
@@ -791,7 +806,9 @@ impl GhApp {
                                     (true, true) => Check::On,
                                     (true, false) => Check::Off,
                                 });
-                                match pr_row(ui, pr, sec.badge, now, rec.map(review_pill), button, check) {
+                                let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
+                                extra.extend(rec.map(review_pill));
+                                match pr_row(ui, pr, sec.badge, now, extra, button, check) {
                                     RowAction::Open if sel_mode => {
                                         if pickable {
                                             check_one = Some(pr.url.clone());
@@ -1125,11 +1142,15 @@ impl eframe::App for GhApp {
                 platform::style_window(w.hwnd.get());
                 platform::enable_acrylic(w.hwnd.get());
             }
-            self.reposition(ctx);
+            // Cursor captured at launch: by now the mouse may have left the taskbar.
+            self.reposition(ctx, None);
+        } else if minimized != Some(true) && ctx.pixels_per_point() != self.placed_ppp {
+            // Landing on a monitor with another scale resizes/moves the window: place it again.
+            self.reposition(ctx, None);
         }
         // Restored by clicking the taskbar button.
         if self.prev_minimized == Some(true) && minimized == Some(false) {
-            self.reposition(ctx);
+            self.reposition(ctx, platform::cursor_pos());
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -1537,6 +1558,17 @@ fn review_pill(r: &review::Record) -> (String, Color32) {
     }
 }
 
+/// Where the user's own PR stands: review decision and merge conflict.
+fn status_pills(pr: &PullRequest) -> Vec<(String, Color32)> {
+    let decision = match pr.decision {
+        Decision::Approved => Some(("aprovado", OPEN)),
+        Decision::ChangesRequested => Some(("mudanças pedidas", DANGER)),
+        Decision::Pending => None,
+    };
+    let conflict = pr.conflict.then_some(("conflito", ATTENTION));
+    decision.into_iter().chain(conflict).map(|(t, c)| (t.to_owned(), c)).collect()
+}
+
 enum RowAction {
     None,
     Open,
@@ -1545,13 +1577,13 @@ enum RowAction {
 }
 
 /// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), then pills
-/// (open threads, last AI review), and optionally a "Revisar" button.
+/// (open threads, review status, last AI review), and optionally a "Revisar" button.
 fn pr_row(
     ui: &mut Ui,
     pr: &PullRequest,
     badge: Option<Color32>,
     now: i64,
-    review: Option<(String, Color32)>,
+    extra: Vec<(String, Color32)>,
     button: bool,
     check: Option<Check>,
 ) -> RowAction {
@@ -1575,7 +1607,7 @@ fn pr_row(
         .filter(|_| pr.open_threads > 0)
         .map(|c| (threads_label(pr.open_threads), c))
         .into_iter()
-        .chain(review)
+        .chain(extra)
         .map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c))
         .collect();
 
@@ -1916,6 +1948,8 @@ mod tests {
             updated_at: 0,
             is_draft: false,
             open_threads: 0,
+            decision: Default::default(),
+            conflict: false,
         };
         let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5)];
         let g = group_by_owner(&items, "me", &[]);

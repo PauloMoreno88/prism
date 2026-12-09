@@ -17,6 +17,19 @@ pub struct PullRequest {
     pub is_draft: bool,
     /// Unresolved review threads relevant to the section (0 when not applicable).
     pub open_threads: u32,
+    /// Review decision; only fetched for the user's own PRs.
+    pub decision: Decision,
+    /// Merge conflict with the base branch; only fetched for the user's own PRs.
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Decision {
+    /// No decision yet (or not fetched).
+    #[default]
+    Pending,
+    Approved,
+    ChangesRequested,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

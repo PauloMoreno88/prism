@@ -14,7 +14,7 @@ Prism is a tiny native Windows app that lives on your taskbar. Click its icon an
 
 | Tab | What it shows |
 |---|---|
-| **Mine** | Your open pull requests |
+| **Mine** | Your open pull requests, tagged *aprovado*, *mudanças pedidas* or *conflito* |
 | **Review** | Pull requests where your review was requested |
 | **Threads** | Two sections: **on my PRs** (unresolved threads others left on your PRs) and **started by me** (unresolved threads you opened on other people's PRs) |
 
