@@ -4,6 +4,8 @@ pub const WINDOW_TITLE: &str = "Prism";
 
 /// Margin (physical px) kept between the panel and the work-area edges.
 const MARGIN: i32 = 8;
+/// Gap between the taskbar and the panel (physical px).
+const TASKBAR_GAP: i32 = 20;
 
 /// Physical-pixel rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,37 +136,113 @@ pub fn work_area_at(x: i32, y: i32) -> Option<Rect> {
     }
 }
 
-/// Windows 11 rounded corners on our (borderless) window. No-op if unsupported.
-pub fn round_corners() {
+/// Prepares our borderless, transparent window for the panel the app paints itself:
+/// dark mode, Windows 11 rounded corners and no DWM border. No-op if unsupported.
+pub fn style_window(hwnd: isize) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
         };
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-
-        let title = wide(WINDOW_TITLE);
-        // SAFETY: valid NUL-terminated title; we only touch a window owned by this process.
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        // SAFETY: `hwnd` is our own window, given by eframe; attributes are plain i32 values.
         unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() {
-                return;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() {
-                return;
-            }
-            let pref = DWMWCP_ROUND;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                &pref as *const _ as *const core::ffi::c_void,
-                std::mem::size_of_val(&pref) as u32,
-            );
+            let set = |attr: i32, value: i32| {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attr as u32,
+                    &value as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of_val(&value) as u32,
+                );
+            };
+            // Windows 11 rounds the window (8 px), clipping the acrylic blur with it; the app
+            // paints its panel with the same radius. No DWM border: the panel has its own.
+            set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+            set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+            set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
         }
     }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// Removes `WS_CAPTION` when present: with it, Windows draws a 1px line on top of the
+/// frameless window. winit adds it back on minimize/restore, so call this every frame
+/// (one `GetWindowLongPtrW` when there is nothing to do).
+pub fn strip_caption(hwnd: isize) {
+    #[cfg(windows)]
+    // SAFETY: `hwnd` is our own window, given by eframe.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
+        };
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let caption = WS_CAPTION as isize;
+        if style & caption != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !caption);
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
+            // The frame change can drop the composition settings: apply them again.
+            enable_acrylic(hwnd as isize);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// Acrylic blur behind the window through `SetWindowCompositionAttribute` (accent policy).
+/// Unlike the DWM system backdrop, it needs no window frame, so it works on our caption-less
+/// window; Windows 11's corner rounding clips it. The app paints its own tint on top.
+pub fn enable_acrylic(hwnd: isize) {
+    #[cfg(windows)]
+    // SAFETY: undocumented but stable user32 export, looked up at runtime (skipped if absent);
+    // both structs are `repr(C)` and outlive the call.
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::{DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow};
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        #[repr(C)]
+        struct AccentPolicy {
+            state: u32,
+            flags: u32,
+            /// Tint, 0xAABBGGRR. Alpha must not be 0 or the blur is not drawn.
+            gradient: u32,
+            animation: u32,
+        }
+        #[repr(C)]
+        struct CompositionData {
+            attribute: u32,
+            data: *mut core::ffi::c_void,
+            size: usize,
+        }
+        type SetWca = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, *mut CompositionData) -> i32;
+        const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+        const WCA_ACCENT_POLICY: u32 = 19;
+
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        // Per-pixel alpha of our (GL) surface, as winit sets up for transparent windows.
+        let empty = CreateRectRgn(0, 0, -1, -1);
+        let bb = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1, hRgnBlur: empty, fTransitionOnMaximized: 0 };
+        DwmEnableBlurBehindWindow(hwnd, &bb);
+        DeleteObject(empty);
+
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) else { return };
+        let set: SetWca = std::mem::transmute(f);
+        let mut policy = AccentPolicy { state: ACCENT_ENABLE_ACRYLICBLURBEHIND, flags: 2, gradient: 0x0128_2a2f, animation: 0 };
+        let mut data = CompositionData {
+            attribute: WCA_ACCENT_POLICY,
+            data: (&mut policy as *mut AccentPolicy).cast(),
+            size: std::mem::size_of::<AccentPolicy>(),
+        };
+        set(hwnd, &mut data);
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
 }
 
 /// Release resident memory while hidden (pages come back on demand when shown).
@@ -221,10 +299,10 @@ fn clamp_or_lo(v: i32, lo: i32, hi: i32) -> i32 {
 ///
 /// The cursor is usually on the taskbar (outside the work area), which tells us where
 /// the taskbar is:
-/// - below `work.bottom` → bottom edge at `work.bottom - 8`, centered horizontally on cursor;
-/// - above `work.top` → top edge at `work.top + 8`, centered horizontally on cursor;
-/// - left of `work.left` → left edge at `work.left + 8`, centered vertically on cursor;
-/// - right of `work.right` → right edge at `work.right - 8`, centered vertically on cursor;
+/// - below `work.bottom` → bottom edge at `work.bottom - 20`, centered horizontally on cursor;
+/// - above `work.top` → top edge at `work.top + 20`, centered horizontally on cursor;
+/// - left of `work.left` → left edge at `work.left + 20`, centered vertically on cursor;
+/// - right of `work.right` → right edge at `work.right - 20`, centered vertically on cursor;
 /// - inside the work area (e.g. launched by shortcut) → same as bottom.
 ///
 /// The result is always clamped inside `work` with an 8 px margin.
@@ -233,15 +311,15 @@ pub fn panel_position(cursor: (i32, i32), work: Rect, size: (i32, i32)) -> (i32,
     let (w, h) = size;
 
     let (x, y) = if cy >= work.bottom {
-        (cx - w / 2, work.bottom - MARGIN - h)
+        (cx - w / 2, work.bottom - TASKBAR_GAP - h)
     } else if cy < work.top {
-        (cx - w / 2, work.top + MARGIN)
+        (cx - w / 2, work.top + TASKBAR_GAP)
     } else if cx < work.left {
-        (work.left + MARGIN, cy - h / 2)
+        (work.left + TASKBAR_GAP, cy - h / 2)
     } else if cx >= work.right {
-        (work.right - MARGIN - w, cy - h / 2)
+        (work.right - TASKBAR_GAP - w, cy - h / 2)
     } else {
-        (cx - w / 2, work.bottom - MARGIN - h)
+        (cx - w / 2, work.bottom - TASKBAR_GAP - h)
     };
 
     (
@@ -313,28 +391,28 @@ mod tests {
     #[test]
     fn taskbar_bottom_centers_on_cursor_above_bar() {
         let p = panel_position((1000, 1050), WORK_BOTTOM_BAR, SIZE);
-        assert_eq!(p, (1000 - 190, 1032 - 8 - 560));
+        assert_eq!(p, (1000 - 190, 1032 - 20 - 560));
     }
 
     #[test]
     fn taskbar_top() {
         let work = Rect { left: 0, top: 48, right: 1920, bottom: 1080 };
         let p = panel_position((700, 20), work, SIZE);
-        assert_eq!(p, (700 - 190, 48 + 8));
+        assert_eq!(p, (700 - 190, 48 + 20));
     }
 
     #[test]
     fn taskbar_left() {
         let work = Rect { left: 64, top: 0, right: 1920, bottom: 1080 };
         let p = panel_position((30, 500), work, SIZE);
-        assert_eq!(p, (64 + 8, 500 - 280));
+        assert_eq!(p, (64 + 20, 500 - 280));
     }
 
     #[test]
     fn taskbar_right() {
         let work = Rect { left: 0, top: 0, right: 1856, bottom: 1080 };
         let p = panel_position((1890, 500), work, SIZE);
-        assert_eq!(p, (1856 - 8 - 380, 500 - 280));
+        assert_eq!(p, (1856 - 20 - 380, 500 - 280));
     }
 
     #[test]
@@ -353,16 +431,16 @@ mod tests {
     #[test]
     fn cursor_inside_work_area_uses_bottom_rule() {
         let p = panel_position((960, 400), WORK_BOTTOM_BAR, SIZE);
-        assert_eq!(p, (960 - 190, 1032 - 8 - 560));
+        assert_eq!(p, (960 - 190, 1032 - 20 - 560));
     }
 
     #[test]
     fn negative_coordinate_monitor() {
         // Secondary monitor to the left of / above the primary.
         let work = Rect { left: -1920, top: -1080, right: 0, bottom: -48 };
-        assert_eq!(panel_position((-1000, -30), work, SIZE), (-1000 - 190, -48 - 8 - 560));
-        assert_eq!(panel_position((-1915, -30), work, SIZE), (-1920 + 8, -48 - 8 - 560));
-        assert_eq!(panel_position((-2, -30), work, SIZE), (-8 - 380, -48 - 8 - 560));
+        assert_eq!(panel_position((-1000, -30), work, SIZE), (-1000 - 190, -48 - 20 - 560));
+        assert_eq!(panel_position((-1915, -30), work, SIZE), (-1920 + 8, -48 - 20 - 560));
+        assert_eq!(panel_position((-2, -30), work, SIZE), (-8 - 380, -48 - 20 - 560));
     }
 
     #[test]

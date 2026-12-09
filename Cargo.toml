@@ -9,12 +9,13 @@ repository = "https://github.com/PauloMoreno88/prism"
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+raw-window-handle = "0.6.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 ureq = { version = "3.6.0", features = ["gzip", "json", "rustls-no-provider", "rustls-webpki-roots"], default-features = false }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_Security", "Win32_Graphics_Dwm", "Win32_System_Time"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_Security", "Win32_Graphics_Dwm", "Win32_System_Time", "Win32_System_LibraryLoader"] }
 
 [profile.release]
 opt-level = "s"

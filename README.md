@@ -38,7 +38,7 @@ Click a PR to open it in your browser. Click outside the panel (or press `Esc`) 
 - **Read-only and safe** — only GraphQL *queries* are sent to `api.github.com`; the token is never stored or logged; only `https://github.com/` links are opened.
 - **No extra login** — reuses your [GitHub CLI](https://cli.github.com/) session (`gh auth token`), with `GITHUB_TOKEN` as a fallback.
 - **You choose the repos** — pick which repositories to watch in the settings screen.
-- **GitHub look** — minimal dark UI based on the Primer dark palette.
+- **Windows 11 look** — translucent acrylic panel with rounded corners, PRs as cards, GitHub accent colors.
 
 ## Requirements
 

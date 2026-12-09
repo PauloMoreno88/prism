@@ -31,6 +31,8 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_resizable(false)
             .with_taskbar(true)
+            // Transparent corners around the rounded panel the app paints.
+            .with_transparent(true)
             .with_icon(std::sync::Arc::new(eframe::egui::IconData {
                 rgba: include_bytes!("../assets/icons/icon_64.rgba").to_vec(),
                 width: 64,

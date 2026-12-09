@@ -17,19 +17,39 @@ use std::time::Duration;
 /// Logical points.
 pub const PANEL_SIZE: [f32; 2] = [380.0, 560.0];
 
-// Primer dark palette (R10).
-const CANVAS: Color32 = Color32::from_rgb(0x0d, 0x11, 0x17);
-const SURFACE: Color32 = Color32::from_rgb(0x16, 0x1b, 0x22);
-const BORDER: Color32 = Color32::from_rgb(0x30, 0x36, 0x3d);
-const BORDER_MUTED: Color32 = Color32::from_rgb(0x21, 0x26, 0x2d);
-const TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
-const MUTED: Color32 = Color32::from_rgb(0x7d, 0x85, 0x90);
+// Dark palette: Windows 11 (Fluent) surfaces on a rounded panel, GitHub accents.
+/// White at `a`/255 opacity (premultiplied), for layers over the translucent window.
+const fn white(a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(a, a, a, a)
+}
+/// Panel background: vertical gradient, and its 1px outline (measured on the reference design).
+const PANEL_TOP: Color32 = Color32::from_rgb(52, 54, 59);
+const PANEL_BOTTOM: Color32 = Color32::from_rgb(33, 34, 39);
+const PANEL_EDGE: Color32 = white(22);
+/// Opacity of the panel tint over the acrylic blur (the first translucent version used 60%).
+const PANEL_ALPHA: u8 = 165;
+/// Panel corner radius: the same as Windows 11's rounded window corners (8 px).
+const PANEL_R: u8 = 8;
+/// Opaque layer for popups, bars and the lifted group.
+const SURFACE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x34);
+const CARD: Color32 = white(12);
+const CARD_HOVER: Color32 = white(22);
+const CARD_STROKE: Color32 = white(30);
+const BORDER: Color32 = white(34);
+const BORDER_MUTED: Color32 = white(16);
+const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf2, 0xf5);
+const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xab);
+/// Header status (Fluent "in progress" teal).
+const TEAL: Color32 = Color32::from_rgb(0x4c, 0xc2, 0xa8);
+/// Card radius and horizontal inset in the list.
+const CARD_R: u8 = 8;
+const CARD_MX: f32 = 10.0;
 const ACCENT: Color32 = Color32::from_rgb(0x44, 0x93, 0xf8);
 const OPEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
 const ATTENTION: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 const DANGER: Color32 = Color32::from_rgb(0xf8, 0x51, 0x49);
-/// Primer "underlineNav" active indicator.
-const TAB_ACTIVE: Color32 = Color32::from_rgb(0xf7, 0x81, 0x66);
+/// Active tab indicator.
+const TAB_ACTIVE: Color32 = ACCENT;
 /// Primer primary button.
 const BTN_PRIMARY: Color32 = Color32::from_rgb(0x23, 0x86, 0x36);
 
@@ -122,6 +142,11 @@ pub struct GhApp {
     /// `input.time` of the current frame (for notice expiry outside UI code).
     time: f64,
 
+    /// Our native window (Win32 HWND), once known.
+    hwnd: Option<isize>,
+    /// Prism logo shown in the header.
+    logo: egui::TextureHandle,
+
     first_frame: bool,
     prev_focused: Option<bool>,
     prev_minimized: Option<bool>,
@@ -164,6 +189,12 @@ impl GhApp {
             selected: HashSet::new(),
             batch_agent: String::new(),
             time: 0.0,
+            hwnd: None,
+            logo: cc.egui_ctx.load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icons/icon_64.rgba")),
+                egui::TextureOptions::LINEAR,
+            ),
             first_frame: true,
             prev_focused: None,
             prev_minimized: None,
@@ -403,7 +434,9 @@ impl GhApp {
 
     fn header_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Pull requests").font(semibold(15.0)).color(TEXT));
+            ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
+            ui.add_space(2.0);
+            ui.label(RichText::new("Pull requests").font(semibold(16.0)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icon_button(ui, Icon::Close, "Sair").clicked() {
@@ -435,7 +468,17 @@ impl GhApp {
             String::new()
         };
         ui.add_space(-4.0);
-        ui.label(RichText::new(status).size(12.0).color(MUTED));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(status).size(12.0).color(MUTED));
+            // AI reviews in progress, highlighted like Fluent's "em andamento".
+            let running = self.reviews.values().filter(|r| r.running()).count();
+            if running > 0 {
+                ui.label(RichText::new("·").size(12.0).color(MUTED));
+                let txt = if running == 1 { "1 revisão em andamento".to_owned() } else { format!("{running} revisões em andamento") };
+                ui.label(RichText::new(txt).size(12.0).color(TEAL));
+            }
+        });
 
         if self.settings.is_none() {
             ui.add_space(4.0);
@@ -568,8 +611,15 @@ impl GhApp {
 
             if sel_mode && !self.selected.is_empty() {
                 let n = self.selected.len();
-                let bar = egui::Panel::bottom("batch_bar")
-                    .frame(Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 8)))
+                egui::Panel::bottom("batch_bar")
+                    .frame(
+                        Frame::new()
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .outer_margin(Margin::same(8)),
+                    )
                     .show_separator_line(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -594,7 +644,6 @@ impl GhApp {
                             });
                         });
                     });
-                ui.painter().hline(bar.response.rect.x_range(), bar.response.rect.top(), Stroke::new(1.0, BORDER));
             }
         }
 
@@ -704,17 +753,17 @@ impl GhApp {
 
                         if lifted == Some(owner.as_str()) {
                             // Empty slot where the lifted group will land.
-                            let s = rect.shrink2(vec2(6.0, 3.0));
-                            ui.painter().rect_filled(s, 6, ACCENT.gamma_multiply(0.06));
-                            ui.painter().rect_stroke(s, 6, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
+                            let s = rect.shrink2(vec2(CARD_MX, 3.0));
+                            ui.painter().rect_filled(s, CARD_R, ACCENT.gamma_multiply(0.06));
+                            ui.painter().rect_stroke(s, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
                             ghost = Some((rect, label, prs.len()));
                         } else if ui.is_rect_visible(at) {
                             let hover = resp.hovered() && !reordering;
                             let style = HeaderStyle {
                                 open: open && !reordering,
                                 grip: hover && !single && !sel_mode,
-                                bg: hover.then_some(SURFACE),
-                                divider: true,
+                                bg: hover.then_some(CARD),
+                                divider: false,
                                 check,
                             };
                             paint_group_header(ui.painter(), at, label, prs.len(), style);
@@ -767,7 +816,7 @@ impl GhApp {
                         let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", tab, si)), target, if holding { 0.0 } else { ANIM });
                         let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", tab, si)), holding, 0.12);
                         let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
-                            .shrink2(vec2(6.0 - 4.0 * lift, 0.0));
+                            .shrink2(vec2(CARD_MX - 4.0 * lift, 1.0));
                         let p = ui.painter();
                         let shadow = egui::Shadow {
                             offset: [0, (2.0 + 4.0 * lift) as i8],
@@ -775,9 +824,9 @@ impl GhApp {
                             spread: 0,
                             color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
                         };
-                        p.add(shadow.as_shape(card, 6));
-                        p.rect_filled(card, 6, SURFACE);
-                        p.rect_stroke(card, 6, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
+                        p.add(shadow.as_shape(card, CARD_R));
+                        p.rect_filled(card, CARD_R, SURFACE);
+                        p.rect_stroke(card, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
                         let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
                         paint_group_header(p, card, label, count, style);
                     }
@@ -1054,7 +1103,7 @@ impl GhApp {
 
 impl eframe::App for GhApp {
     /// Runs every frame, and also while minimized when the worker calls `request_repaint`.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_events();
         self.time = ctx.input(|i| i.time);
         self.drain_reviews(self.time);
@@ -1067,7 +1116,15 @@ impl eframe::App for GhApp {
 
         if self.first_frame {
             self.first_frame = false;
-            platform::round_corners();
+            // The exact window (searching by title also finds a hidden helper window).
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                self.hwnd = Some(w.hwnd.get());
+                platform::style_window(w.hwnd.get());
+                platform::enable_acrylic(w.hwnd.get());
+            }
             self.reposition(ctx);
         }
         // Restored by clicking the taskbar button.
@@ -1083,13 +1140,18 @@ impl eframe::App for GhApp {
         if self.prev_minimized == Some(false) && minimized == Some(true) {
             platform::trim_memory();
         }
+        if let Some(h) = self.hwnd
+            && minimized != Some(true)
+        {
+            platform::strip_caption(h);
+        }
         self.prev_focused = focused;
         self.prev_minimized = minimized;
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0, CANVAS);
+        paint_panel(ui.painter(), full);
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.selecting {
@@ -1136,7 +1198,10 @@ impl eframe::App for GhApp {
                 }
             }
         } else {
-            egui::CentralPanel::no_frame().show(ui, |ui| self.list_ui(ui));
+            // Bottom margin keeps the list clear of the panel's rounded corners.
+            egui::CentralPanel::no_frame()
+                .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
+                .show(ui, |ui| self.list_ui(ui));
         }
 
         // Transient notice (e.g. browser failed to open).
@@ -1146,29 +1211,56 @@ impl eframe::App for GhApp {
                 self.notice = None;
             } else {
                 let p = ui.painter();
-                let galley = p.layout(msg.clone(), FontId::proportional(12.0), DANGER, full.width() - 2.0 * PAD_X);
-                let h = galley.size().y + 12.0;
-                let r = Rect::from_min_max(pos2(full.left(), full.bottom() - h), full.right_bottom());
-                p.rect_filled(r, 0, SURFACE);
-                p.hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
-                p.galley(pos2(r.left() + PAD_X, r.top() + 6.0), galley, DANGER);
+                // Floating toast inside the rounded panel.
+                let galley = p.layout(msg.clone(), FontId::proportional(12.0), DANGER, full.width() - 2.0 * PAD_X - 24.0);
+                let h = galley.size().y + 16.0;
+                let r = Rect::from_min_max(pos2(full.left() + 10.0, full.bottom() - 10.0 - h), full.right_bottom() - vec2(10.0, 10.0));
+                p.rect_filled(r, 10, SURFACE);
+                p.rect_stroke(r, 10, Stroke::new(1.0, DANGER.gamma_multiply(0.5)), StrokeKind::Inside);
+                p.galley(pos2(r.left() + 12.0, r.top() + 8.0), galley, DANGER);
                 ui.ctx().request_repaint_after(Duration::from_secs_f64((*until - now).max(0.1)));
             }
         }
 
-        // 1px window border (borderless window).
-        ui.painter().rect_stroke(full, 0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+
+        // Panel outline, on top of everything.
+        ui.painter().rect_stroke(full, PANEL_R, Stroke::new(1.0, PANEL_EDGE), StrokeKind::Inside);
 
         // Keep "Atualizado há X min" fresh while visible.
         ui.ctx().request_repaint_after(Duration::from_secs(30));
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        CANVAS.to_normalized_gamma_f32()
+        // Transparent: only the rounded panel painted in `ui` is visible.
+        [0.0; 4]
     }
 }
 
 // ---------------------------------------------------------------------- style
+
+/// Rounded panel filled with the top-to-bottom gradient (a triangle fan with vertex colors).
+fn paint_panel(p: &egui::Painter, rect: Rect) {
+    use egui::epaint::{Mesh, RoundedRect, tessellator::path::rounded_rectangle};
+    let color_at = |y: f32| {
+        let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        let (a, b) = (PANEL_TOP, PANEL_BOTTOM);
+        // Translucent: the acrylic blur (platform::enable_acrylic) shows through.
+        Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), PANEL_ALPHA)
+    };
+    let mut outline = Vec::new();
+    rounded_rectangle(&mut outline, RoundedRect::new(rect, PANEL_R as f32));
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), color_at(rect.center().y));
+    for &q in &outline {
+        mesh.colored_vertex(q, color_at(q.y));
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(mesh);
+}
 
 fn setup_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -1193,13 +1285,13 @@ fn visuals() -> egui::Visuals {
     let r = CornerRadius::same(6);
     let border = Stroke::new(1.0, BORDER);
 
-    v.panel_fill = CANVAS;
+    v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = SURFACE;
     v.window_stroke = border;
     v.window_corner_radius = r;
     v.menu_corner_radius = r;
-    v.extreme_bg_color = CANVAS;
-    v.text_edit_bg_color = Some(CANVAS);
+    v.extreme_bg_color = CARD;
+    v.text_edit_bg_color = Some(CARD);
     v.faint_bg_color = SURFACE;
     v.weak_text_color = Some(MUTED);
     v.hyperlink_color = ACCENT;
@@ -1210,26 +1302,27 @@ fn visuals() -> egui::Visuals {
     v.interact_cursor = Some(CursorIcon::PointingHand);
 
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = CANVAS;
-    w.noninteractive.weak_bg_fill = CANVAS;
+    w.noninteractive.bg_fill = Color32::TRANSPARENT;
+    w.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
     w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_MUTED);
     w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     w.noninteractive.corner_radius = r;
 
-    w.inactive.bg_fill = SURFACE;
-    w.inactive.weak_bg_fill = SURFACE;
-    w.inactive.bg_stroke = border;
+    w.inactive.bg_fill = CARD;
+    w.inactive.weak_bg_fill = CARD;
+    w.inactive.bg_stroke = Stroke::new(1.0, CARD_STROKE);
     w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     w.inactive.corner_radius = r;
 
-    w.hovered.bg_fill = BORDER_MUTED;
-    w.hovered.weak_bg_fill = BORDER_MUTED;
-    w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x48, 0x4f, 0x58));
+    w.hovered.bg_fill = CARD_HOVER;
+    w.hovered.weak_bg_fill = CARD_HOVER;
+    w.hovered.bg_stroke = Stroke::new(1.0, BORDER);
     w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
     w.hovered.corner_radius = r;
 
     w.active.bg_fill = BORDER;
     w.active.weak_bg_fill = BORDER;
+    // Text fields: accent border when focused (Fluent).
     w.active.bg_stroke = Stroke::new(1.0, ACCENT);
     w.active.fg_stroke = Stroke::new(1.0, TEXT);
     w.active.corner_radius = r;
@@ -1348,7 +1441,7 @@ fn tab_button(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) ->
             pos2(rect.left() + text_w + 6.0 + pw / 2.0, rect.center().y - 1.0),
             vec2(pw, 18.0),
         );
-        p.rect_filled(pill, 9, BORDER);
+        p.rect_filled(pill, 9, if selected { ACCENT.gamma_multiply(0.3) } else { CARD_HOVER });
         p.galley(pill.center() - g.size() / 2.0, g, TEXT);
     }
     let underline = if selected {
@@ -1359,8 +1452,8 @@ fn tab_button(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) ->
         None
     };
     if let Some(col) = underline {
-        let r = Rect::from_min_max(pos2(rect.left() - 2.0, rect.bottom() - 2.0), pos2(rect.right() + 2.0, rect.bottom()));
-        p.rect_filled(r, 1, col);
+        let r = Rect::from_min_max(pos2(rect.left() + 2.0, rect.bottom() - 3.0), pos2(rect.right() - 2.0, rect.bottom()));
+        p.rect_filled(r, 2, col);
     }
     resp
 }
@@ -1464,19 +1557,19 @@ fn pr_row(
 ) -> RowAction {
     let p = ui.painter().clone();
     let width = ui.available_width();
-    let (pad_y, dot_col) = (10.0, 16.0);
-    let text_x = PAD_X + dot_col;
+    // Card inset in the list, then padding inside the card.
+    let (mx, my, pad, pad_y, dot_col) = (CARD_MX, 3.0, 12.0, 10.0, 16.0);
+    let inner_w = width - 2.0 * mx - 2.0 * pad;
     let small = FontId::proportional(12.0);
 
     let time_g = p.layout_no_wrap(relative_time(now, pr.updated_at), small.clone(), MUTED);
-    let meta_w = (width - text_x - PAD_X - time_g.size().x - 8.0).max(20.0);
+    let meta_w = (inner_w - dot_col - time_g.size().x - 8.0).max(20.0);
     // The owner is shown by the group header; keep only the repo name here.
     let repo = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(_, r)| r);
     let meta_g = p.layout_job(elided_job(format!("{repo} #{}", pr.number), small, MUTED, meta_w, 1));
-    let btn_g = button
-        .then(|| p.layout_no_wrap("Revisar".into(), FontId::proportional(12.0), TEXT));
+    let btn_g = button.then(|| p.layout_no_wrap("Revisar".into(), FontId::proportional(12.0), TEXT));
     let btn_size = btn_g.as_ref().map(|g| g.size() + vec2(18.0, 8.0));
-    let title_w = (width - text_x - PAD_X - btn_size.map_or(0.0, |s| s.x + 10.0)).max(20.0);
+    let title_w = (inner_w - dot_col - btn_size.map_or(0.0, |s| s.x + 10.0)).max(20.0);
     let title_g = p.layout_job(elided_job(pr.title.clone(), FontId::proportional(14.0), TEXT, title_w, 2));
     let pills: Vec<_> = badge
         .filter(|_| pr.open_threads > 0)
@@ -1487,57 +1580,60 @@ fn pr_row(
         .collect();
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
-    let badge_h = pills.first().map_or(0.0, |(g, _)| g.size().y + 4.0 + 6.0);
+    let badge_h = pills.first().map_or(0.0, |(g, _)| g.size().y + 4.0 + 7.0);
     let title_h = title_g.size().y.max(btn_size.map_or(0.0, |s| s.y));
-    let h = pad_y + meta_h + 3.0 + title_h + badge_h + pad_y;
+    let card_h = pad_y + meta_h + 3.0 + title_h + badge_h + pad_y;
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-    // Registered after the row, so it wins the click when the pointer is on it.
+    let (rect, _) = ui.allocate_exact_size(vec2(width, card_h + 2.0 * my), Sense::hover());
+    let card = rect.shrink2(vec2(mx, my));
+    let resp = ui.interact(card, ui.scope_id().with(("card", pr.url.as_str())), Sense::click());
+    let left = card.left() + pad;
+    // Registered after the card, so it wins the click when the pointer is on it.
     let btn = btn_size.map(|s| {
-        let r = Rect::from_min_size(pos2(rect.right() - PAD_X - s.x, rect.top() + pad_y + meta_h + 3.0), s);
+        let r = Rect::from_min_size(pos2(card.right() - pad - s.x, card.top() + pad_y + meta_h + 3.0), s);
         (r, ui.interact(r, resp.id.with("review"), Sense::click()))
     });
     if !ui.is_rect_visible(rect) {
         return RowAction::None;
     }
-    if resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered()) {
-        p.rect_filled(rect, 0, SURFACE);
-    }
+    let hot = resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered());
+    let selected = check == Some(Check::On);
+    p.rect_filled(card, CARD_R, if hot { CARD_HOVER } else { CARD });
+    let edge = if selected { ACCENT.gamma_multiply(0.7) } else { CARD_STROKE };
+    p.rect_stroke(card, CARD_R, Stroke::new(1.0, edge), StrokeKind::Inside);
     if let (Some((r, b)), Some(g)) = (&btn, btn_g) {
-        let hot = b.hovered();
-        p.rect_filled(*r, 6, if hot { BORDER } else { CANVAS });
-        p.rect_stroke(*r, 6, Stroke::new(1.0, if hot { ACCENT } else { BORDER }), StrokeKind::Inside);
+        let on = b.hovered();
+        p.rect_filled(*r, 6, if on { ACCENT.gamma_multiply(0.25) } else { CARD });
+        p.rect_stroke(*r, 6, Stroke::new(1.0, if on { ACCENT } else { CARD_STROKE }), StrokeKind::Inside);
         p.galley(r.center() - g.size() / 2.0, g, TEXT);
     }
 
-    let mut y = rect.top() + pad_y;
-    let dot = pos2(rect.left() + PAD_X + 4.0, y + meta_h / 2.0);
+    let mut y = card.top() + pad_y;
+    let dot = pos2(left + 4.0, y + meta_h / 2.0);
     match check {
         Some(c) => paint_check(&p, dot, c),
         None => {
             p.circle_filled(dot, 4.0, if pr.is_draft { MUTED } else { OPEN });
         }
     }
-    p.galley(pos2(rect.left() + text_x, y), meta_g, MUTED);
-    p.galley(pos2(rect.right() - PAD_X - time_g.size().x, y), time_g, MUTED);
+    p.galley(pos2(left + dot_col, y), meta_g, MUTED);
+    p.galley(pos2(card.right() - pad - time_g.size().x, y), time_g, MUTED);
     y += meta_h + 3.0;
 
-    p.galley(pos2(rect.left() + text_x, y), title_g, TEXT);
+    p.galley(pos2(left + dot_col, y), title_g, TEXT);
     y += title_h;
 
     if !pills.is_empty() {
-        y += 6.0;
-        let mut x = rect.left() + text_x;
+        y += 7.0;
+        let mut x = left + dot_col;
         for (g, c) in pills {
             let pill = Rect::from_min_size(pos2(x, y), g.size() + vec2(14.0, 4.0));
-            p.rect_filled(pill, 10, c.gamma_multiply(0.1));
-            p.rect_stroke(pill, 10, Stroke::new(1.0, c.gamma_multiply(0.6)), StrokeKind::Inside);
+            p.rect_filled(pill, 10, c.gamma_multiply(0.14));
             p.galley(pill.min + vec2(7.0, 2.0), g, c);
             x = pill.right() + 6.0;
         }
     }
 
-    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
     if let Some((r, b)) = btn
         && b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Revisar com IA").clicked()
     {
@@ -1551,26 +1647,22 @@ fn pr_row(
     }
 }
 
-/// Section title inside a tab: colored accent bar + title + hint + count.
+/// Section title inside a tab (Fluent style): colored dot + "Title · n" + hint.
 fn section_header(ui: &mut Ui, title: &str, hint: &str, count: usize, color: Color32) {
     let p = ui.painter().clone();
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    p.rect_filled(rect, 0, color.gamma_multiply(0.08));
-    let bar = Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height()));
-    p.rect_filled(bar, 0, color);
-
-    let title_g = p.layout_no_wrap(format!("{title} · {count}"), semibold(12.0), color);
     let x = rect.left() + PAD_X;
-    let cy = rect.center().y;
+    let cy = rect.center().y + 2.0;
+    p.circle_filled(pos2(x + 3.0, cy), 3.5, color);
+    let title_g = p.layout_no_wrap(format!("{title} · {count}"), semibold(12.5), TEXT);
     let title_w = title_g.size().x;
-    p.galley(pos2(x, cy - title_g.size().y / 2.0), title_g, color);
+    p.galley(pos2(x + 12.0, cy - title_g.size().y / 2.0), title_g, TEXT);
     let hint_g = p.layout_no_wrap(hint.to_owned(), FontId::proportional(11.5), MUTED);
-    p.galley(pos2(x + title_w + 8.0, cy - hint_g.size().y / 2.0), hint_g, MUTED);
-    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+    p.galley(pos2(x + 12.0 + title_w + 8.0, cy - hint_g.size().y / 2.0), hint_g, MUTED);
 }
 
 struct HeaderStyle {
@@ -1593,40 +1685,40 @@ enum Check {
     Disabled,
 }
 
-/// 12 px checkbox centered on `c`.
+/// 14 px round check (Fluent style) centered on `c`.
 fn paint_check(p: &egui::Painter, c: Pos2, state: Check) {
-    let r = Rect::from_center_size(c, vec2(12.0, 12.0));
+    let r = 7.0;
     match state {
         Check::On | Check::Partial => {
-            p.rect_filled(r, 3, ACCENT);
-            let s = Stroke::new(1.6, CANVAS);
+            p.circle_filled(c, r, ACCENT);
+            let s = Stroke::new(1.6, Color32::WHITE);
             if state == Check::On {
-                p.line_segment([c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5)], s);
-                p.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], s);
+                p.line_segment([c + vec2(-3.2, 0.2), c + vec2(-1.0, 2.6)], s);
+                p.line_segment([c + vec2(-1.0, 2.6), c + vec2(3.4, -2.4)], s);
             } else {
                 p.line_segment([c + vec2(-3.0, 0.0), c + vec2(3.0, 0.0)], s);
             }
         }
         Check::Off => {
-            p.rect_stroke(r, 3, Stroke::new(1.2, MUTED), StrokeKind::Inside);
+            p.circle_stroke(c, r - 0.5, Stroke::new(1.3, MUTED));
         }
         Check::Disabled => {
-            p.rect_filled(r, 3, BORDER_MUTED);
-            p.rect_stroke(r, 3, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.circle_filled(c, r, CARD);
+            p.circle_stroke(c, r - 0.5, Stroke::new(1.0, CARD_STROKE));
         }
     }
 }
 
-/// Paints a collapsible owner header (chevron + name + count pill) into `rect`.
+/// Paints a collapsible owner header (chevron + "name · n") into `rect`.
 fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, style: HeaderStyle) {
     let HeaderStyle { open, grip, bg, divider, check } = style;
     let width = rect.width();
     if let Some(bg) = bg {
-        p.rect_filled(rect, 0, bg);
+        p.rect_filled(rect.shrink2(vec2(CARD_MX, 2.0)), CARD_R, bg);
     }
     // Grip (2×3 dots): hints that the group can be dragged.
     if grip {
-        let gx = rect.right() - 6.0;
+        let gx = rect.right() - PAD_X - 2.0;
         for row in -1..=1 {
             for col in 0..2 {
                 let c = pos2(gx - col as f32 * 4.0, rect.center().y + row as f32 * 4.0);
@@ -1634,28 +1726,27 @@ fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, 
             }
         }
     }
-    let c = pos2(rect.left() + PAD_X + 4.0, rect.center().y);
+    let c = pos2(rect.left() + PAD_X + 6.0, rect.center().y);
     if let Some(state) = check {
         paint_check(p, c, state);
     } else {
-    let tri = if open {
-        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
-    } else {
-        vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
-    };
-    p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
+        let tri = if open {
+            vec![c + vec2(-3.5, -1.5), c + vec2(3.5, -1.5), c + vec2(0.0, 2.5)]
+        } else {
+            vec![c + vec2(-1.5, -3.5), c + vec2(2.5, 0.0), c + vec2(-1.5, 3.5)]
+        };
+        p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
     }
 
-    let count_g = p.layout_no_wrap(count.to_string(), FontId::proportional(11.5), TEXT);
-    let pill_w = (count_g.size().x + 12.0).max(20.0);
-    let name_w = (width - PAD_X - 16.0 - PAD_X - pill_w - 8.0).max(20.0);
-    let name_g = p.layout_job(elided_job(label.to_owned(), semibold(13.0), TEXT, name_w, 1));
-    p.galley(pos2(rect.left() + PAD_X + 16.0, rect.center().y - name_g.size().y / 2.0), name_g, TEXT);
-    let pill = Rect::from_center_size(pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y), vec2(pill_w, 18.0));
-    p.rect_filled(pill, 9, BORDER);
-    p.galley(pill.center() - count_g.size() / 2.0, count_g, TEXT);
+    let x = rect.left() + PAD_X + 18.0;
+    let count_g = p.layout_no_wrap(format!("· {count}"), FontId::proportional(12.0), MUTED);
+    let name_w = (width - (x - rect.left()) - PAD_X - count_g.size().x - 24.0).max(20.0);
+    let name_g = p.layout_job(elided_job(label.to_owned(), semibold(12.5), TEXT, name_w, 1));
+    let name_w = name_g.size().x;
+    p.galley(pos2(x, rect.center().y - name_g.size().y / 2.0), name_g, TEXT);
+    p.galley(pos2(x + name_w + 5.0, rect.center().y - count_g.size().y / 2.0), count_g, MUTED);
     if divider {
-        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+        p.hline(rect.shrink2(vec2(PAD_X, 0.0)).x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
     }
 }
 
