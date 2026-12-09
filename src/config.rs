@@ -12,11 +12,18 @@ pub struct Config {
     pub refresh_minutes: u64,
     /// Owner groups order set by dragging (lowercase logins), shared by all tabs.
     pub group_order: Vec<String>,
+    /// "Revisar com IA" (review tab).
+    pub review: crate::review::ReviewConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { repos: RepoSet::new(), refresh_minutes: 5, group_order: Vec::new() }
+        Self {
+            repos: RepoSet::new(),
+            refresh_minutes: 5,
+            group_order: Vec::new(),
+            review: Default::default(),
+        }
     }
 }
 

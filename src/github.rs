@@ -85,6 +85,23 @@ impl Client {
     }
 
     /// POSTs a read-only GraphQL query and returns its `data` object.
+    /// Of `urls` (at most 50 are checked), those whose PR is merged, closed or gone.
+    pub fn closed_prs(&self, urls: &[String]) -> Result<Vec<String>, String> {
+        let urls = &urls[..urls.len().min(50)];
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let defs: Vec<String> = (0..urls.len()).map(|i| format!("$u{i}: URI!")).collect();
+        let fields: Vec<String> = (0..urls.len())
+            .map(|i| format!("r{i}: resource(url: $u{i}) {{ ... on PullRequest {{ state }} }}"))
+            .collect();
+        let query = format!("query({}) {{ {} }}", defs.join(", "), fields.join(" "));
+        let vars: serde_json::Map<String, Value> =
+            urls.iter().enumerate().map(|(i, u)| (format!("u{i}"), json!(u))).collect();
+        let data = self.graphql(&query, Value::Object(vars))?;
+        Ok(parse_closed(&data, urls))
+    }
+
     fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
@@ -329,6 +346,19 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
 }
 
 /// Parses the `data` object of REPOS_QUERY: (repos, next cursor if more pages).
+/// `rN` = null (gone / no access) or a non-OPEN state -> closed. Missing keys are kept.
+pub fn parse_closed(data: &Value, urls: &[String]) -> Vec<String> {
+    urls.iter()
+        .enumerate()
+        .filter(|(i, _)| match data.get(format!("r{i}")) {
+            Some(Value::Null) => true,
+            Some(v) => v.get("state").and_then(Value::as_str).is_some_and(|s| s != "OPEN"),
+            None => false,
+        })
+        .map(|(_, u)| u.clone())
+        .collect()
+}
+
 pub fn parse_repos_page(data: &Value) -> Result<(Vec<RepoInfo>, Option<String>), String> {
     let r = data
         .pointer("/viewer/repositories")
@@ -360,7 +390,7 @@ pub fn parse_repos_page(data: &Value) -> Result<(Vec<RepoInfo>, Option<String>),
 // Time
 // ---------------------------------------------------------------------------
 
-fn now_unix() -> i64 {
+pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -559,6 +589,13 @@ mod tests {
         assert_eq!(status_error(401, false, ""), MSG_BAD_TOKEN);
         assert_eq!(status_error(403, false, "API rate limit exceeded"), MSG_RATE_LIMIT);
         assert_eq!(status_error(429, false, ""), MSG_RATE_LIMIT);
+    }
+
+    #[test]
+    fn closed_prs_parsed() {
+        let urls: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let data = json!({ "r0": { "state": "OPEN" }, "r1": { "state": "MERGED" }, "r2": null });
+        assert_eq!(parse_closed(&data, &urls), ["b", "c"]);
     }
 
     #[test]

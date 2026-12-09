@@ -49,6 +49,8 @@ pub enum Command {
     LoadRepos,
     /// New repo selection / refresh interval; worker re-filters and refetches.
     SetConfig(crate::config::Config),
+    /// Which of these PR urls are merged/closed (to forget their AI reviews).
+    CheckClosed(Vec<String>),
 }
 
 /// Worker -> UI.
@@ -57,6 +59,8 @@ pub enum Event {
     Loading,
     Snapshot(Snapshot),
     Repos(Vec<RepoInfo>),
+    /// Answer to `CheckClosed`.
+    Closed(Vec<String>),
     /// User-facing message (pt-BR). Must never contain the token (S2).
     Error(String),
 }

@@ -5,6 +5,7 @@ mod config;
 mod github;
 mod model;
 mod platform;
+mod review;
 mod worker;
 
 use std::sync::mpsc;

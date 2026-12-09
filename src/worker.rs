@@ -26,6 +26,12 @@ pub fn spawn(
                         Ok(r) => send(Event::Repos(r)),
                         Err(e) => send(Event::Error(e)),
                     },
+                    // Best effort: on failure it is simply asked again after the next refresh.
+                    Some(Command::CheckClosed(urls)) => {
+                        if let Ok(closed) = client().and_then(|c| c.closed_prs(&urls)) {
+                            send(Event::Closed(closed));
+                        }
+                    }
                     Some(Command::SetConfig(c)) => {
                         config = c;
                         cmd = Some(Command::Refresh);

@@ -3,14 +3,15 @@
 use crate::config::Config;
 use crate::model::{Command, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
+use crate::review::{self, Agent};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 /// Logical points.
@@ -68,6 +69,8 @@ struct Settings {
     draft: Config,
     search: String,
     save_error: Option<String>,
+    /// false = repositories, true = "Revisão com IA".
+    ai_page: bool,
 }
 
 enum SettingsAction {
@@ -103,6 +106,22 @@ pub struct GhApp {
     /// Group settling into its slot after a drop: (section, owner, until `input.time`).
     settle: Option<(u8, String, f64)>,
 
+    /// Last AI review per PR url (persisted; forgotten when the PR is merged/closed).
+    reviews: review::Log,
+    /// AI picker open for (PR url, anchor point).
+    picker: Option<(String, Pos2)>,
+    review_tx: Sender<(String, ReviewMsg)>,
+    review_rx: Receiver<(String, ReviewMsg)>,
+    /// Queued reviews (PR urls), oldest first.
+    queue: VecDeque<String>,
+    /// Batch selection mode of the review tab, and the PR urls checked.
+    selecting: bool,
+    selected: HashSet<String>,
+    /// Agent picked in the batch action bar.
+    batch_agent: String,
+    /// `input.time` of the current frame (for notice expiry outside UI code).
+    time: f64,
+
     first_frame: bool,
     prev_focused: Option<bool>,
     prev_minimized: Option<bool>,
@@ -118,6 +137,7 @@ impl GhApp {
         setup_style(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
 
+        let (review_tx, review_rx) = mpsc::channel();
         let mut app = Self {
             config,
             cmd_tx,
@@ -135,12 +155,36 @@ impl GhApp {
             expanded: HashSet::new(),
             drag: None,
             settle: None,
+            reviews: review::load_log(),
+            picker: None,
+            review_tx,
+            review_rx,
+            queue: VecDeque::new(),
+            selecting: false,
+            selected: HashSet::new(),
+            batch_agent: String::new(),
+            time: 0.0,
             first_frame: true,
             prev_focused: None,
             prev_minimized: None,
         };
         if app.config.repos.is_empty() {
             app.open_settings();
+        }
+        // Resume what was pending when the app closed: the queue, and watching running reviews.
+        let now = unix_now();
+        let mut queued: Vec<(i64, String)> =
+            app.reviews.iter().filter(|(_, r)| r.running() && r.queued).map(|(u, r)| (r.started_at, u.clone())).collect();
+        queued.sort();
+        app.queue = queued.into_iter().map(|(_, u)| u).collect();
+        let running: Vec<(String, String)> =
+            app.reviews.iter().filter(|(_, r)| r.active()).map(|(u, r)| (u.clone(), r.terminal.clone())).collect();
+        for (url, terminal) in running {
+            if terminal.is_empty() {
+                app.finish_review(&url, review::Progress::Failed(now));
+            } else {
+                app.spawn_watch(&cc.egui_ctx, url, terminal);
+            }
         }
         app
     }
@@ -163,9 +207,137 @@ impl GhApp {
     }
 
     fn open_settings(&mut self) {
-        self.settings = Some(Settings { draft: self.config.clone(), search: String::new(), save_error: None });
+        self.settings = Some(Settings { draft: self.config.clone(), search: String::new(), save_error: None, ai_page: false });
         if self.repos.is_none() && !self.repos_loading {
             self.load_repos();
+        }
+    }
+
+    /// Queues AI reviews of these PRs; `pump` starts them as slots free up.
+    fn enqueue_reviews(&mut self, urls: Vec<String>, agent: &str) {
+        let now = unix_now();
+        for url in urls {
+            let record = review::Record {
+                agent: agent.to_owned(),
+                terminal: String::new(),
+                started_at: now,
+                finished_at: None,
+                failed: false,
+                queued: true,
+            };
+            self.reviews.insert(url.clone(), record);
+            self.queue.push_back(url);
+        }
+        self.save_reviews();
+        if self.config.review.last_agent != agent {
+            self.config.review.last_agent = agent.to_owned();
+            if let Err(e) = self.config.save() {
+                self.notice = Some((e, self.time + 8.0));
+            }
+        }
+    }
+
+    /// Starts queued reviews while fewer than `max_parallel` are active.
+    fn pump(&mut self, ctx: &egui::Context) {
+        let max = self.config.review.max_parallel.max(1) as usize;
+        let mut changed = false;
+        while self.reviews.values().filter(|r| r.active()).count() < max {
+            let Some(url) = self.queue.pop_front() else { break };
+            let Some(rec) = self.reviews.get_mut(&url).filter(|r| r.running() && r.queued) else { continue };
+            rec.queued = false;
+            let name = rec.agent.clone();
+            changed = true;
+            let agent = self.config.review.agents.iter().find(|a| a.name == name).cloned();
+            match (agent, review::pr_from_url(&url)) {
+                (Some(agent), Some(pr)) => self.start_review(ctx, pr, agent),
+                _ => {
+                    self.finish_review(&url, review::Progress::Failed(unix_now()));
+                    self.notice = Some((format!("IA '{name}' não está mais configurada."), self.time + 8.0));
+                }
+            }
+        }
+        if changed {
+            self.save_reviews();
+        }
+    }
+
+    /// Starts the AI review off the UI thread, then watches it.
+    fn start_review(&self, ctx: &egui::Context, pr: PullRequest, agent: Agent) {
+        let (cfg, tx, ctx) = (self.config.review.clone(), self.review_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let started = review::launch(&cfg, &agent, &pr);
+            let terminal = started.as_ref().ok().cloned();
+            let _ = tx.send((pr.url.clone(), ReviewMsg::Started(started)));
+            ctx.request_repaint();
+            if let Some(p) = terminal.and_then(|t| review::watch(&t)) {
+                let _ = tx.send((pr.url, ReviewMsg::Finished(p)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_watch(&self, ctx: &egui::Context, url: String, terminal: String) {
+        let (tx, ctx) = (self.review_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(p) = review::watch(&terminal) {
+                let _ = tx.send((url, ReviewMsg::Finished(p)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn finish_review(&mut self, url: &str, p: review::Progress) {
+        let Some(r) = self.reviews.get_mut(url) else { return };
+        match p {
+            review::Progress::Running => return,
+            review::Progress::Done(at) => r.finished_at = Some(at),
+            review::Progress::Failed(at) => {
+                r.finished_at = Some(at);
+                r.failed = true;
+            }
+        }
+        self.save_reviews();
+    }
+
+    fn save_reviews(&mut self) {
+        if let Err(e) = review::save_log(&self.reviews) {
+            self.notice = Some((e, self.time + 8.0));
+        }
+    }
+
+    fn drain_reviews(&mut self, now: f64) {
+        while let Ok((url, msg)) = self.review_rx.try_recv() {
+            match msg {
+                ReviewMsg::Started(Ok(terminal)) => {
+                    if let Some(r) = self.reviews.get_mut(&url) {
+                        r.terminal = terminal;
+                        self.save_reviews();
+                    }
+                }
+                ReviewMsg::Started(Err(e)) => {
+                    self.finish_review(&url, review::Progress::Failed(unix_now()));
+                    self.notice = Some((e, now + 8.0));
+                }
+                ReviewMsg::Finished(p) => self.finish_review(&url, p),
+            }
+        }
+    }
+
+    /// After a refresh: ask GitHub about reviewed PRs no longer listed, to forget merged/closed ones.
+    fn check_vanished(&self, snap: &Snapshot) {
+        let listed: HashSet<&str> = [&snap.mine, &snap.review_requested, &snap.threads_on_mine, &snap.threads_started]
+            .into_iter()
+            .flatten()
+            .map(|p| p.url.as_str())
+            .collect();
+        let vanished: Vec<String> = self
+            .reviews
+            .iter()
+            .filter(|(u, r)| !r.running() && !listed.contains(u.as_str()))
+            .map(|(u, _)| u.clone())
+            .collect();
+        if !vanished.is_empty() {
+            self.send(Command::CheckClosed(vanished));
         }
     }
 
@@ -174,9 +346,18 @@ impl GhApp {
             match ev {
                 Event::Loading => self.loading = true,
                 Event::Snapshot(s) => {
+                    self.check_vanished(&s);
                     self.snapshot = Some(s);
                     self.loading = false;
                     self.error = None;
+                }
+                Event::Closed(urls) => {
+                    if !urls.is_empty() {
+                        for u in &urls {
+                            self.reviews.remove(u);
+                        }
+                        self.save_reviews();
+                    }
                 }
                 Event::Repos(r) => {
                     self.repos = Some(r);
@@ -271,6 +452,7 @@ impl GhApp {
                     let count = counts.map(|c| c[i]);
                     if tab_button(ui, label, count, self.tab == tab).clicked() {
                         self.tab = tab;
+                        self.selecting = false;
                     }
                 }
             });
@@ -328,6 +510,94 @@ impl GhApp {
                 });
         }
 
+        // Batch selection (review tab): toolbar on top, action bar at the bottom.
+        let sel_mode = self.selecting && self.tab == Tab::Review;
+        let mut batch_go = false;
+        if self.tab == Tab::Review && !snap.review_requested.is_empty() {
+            let selectable = |p: &&PullRequest| !self.reviews.get(&p.url).is_some_and(|r| r.running());
+            let mut pick: Option<Vec<String>> = None;
+            Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if sel_mode {
+                        let ready = snap.review_requested.iter().filter(selectable).filter(|p| !p.is_draft);
+                        if link_button(ui, "Todos").on_hover_text("Todos, exceto rascunhos").clicked() {
+                            pick = Some(ready.clone().map(|p| p.url.clone()).collect());
+                        }
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Não revisados").on_hover_text("Sem revisão concluída, exceto rascunhos").clicked() {
+                            let never = |p: &&PullRequest| self.reviews.get(&p.url).is_none_or(|r| r.failed);
+                            pick = Some(ready.filter(never).map(|p| p.url.clone()).collect());
+                        }
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Nenhum").clicked() {
+                            pick = Some(Vec::new());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if link_button(ui, "Cancelar").clicked() {
+                                self.selecting = false;
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new("Revisar vários de uma vez").size(12.0).color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if link_button(ui, "Selecionar").clicked() {
+                                self.selecting = true;
+                                self.selected.clear();
+                                let agents = &self.config.review.agents;
+                                if !agents.iter().any(|a| a.name == self.batch_agent) {
+                                    let last = &self.config.review.last_agent;
+                                    self.batch_agent = agents
+                                        .iter()
+                                        .find(|a| &a.name == last)
+                                        .or(agents.first())
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_default();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            hline_full(ui, BORDER_MUTED);
+            if let Some(urls) = pick {
+                self.selected = urls.into_iter().collect();
+            }
+            // Drop checks of PRs that started meanwhile or left the list.
+            let listed: HashSet<&str> = snap.review_requested.iter().filter(selectable).map(|p| p.url.as_str()).collect();
+            self.selected.retain(|u| listed.contains(u.as_str()));
+
+            if sel_mode && !self.selected.is_empty() {
+                let n = self.selected.len();
+                let bar = egui::Panel::bottom("batch_bar")
+                    .frame(Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 8)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let txt = if n == 1 { "1 selecionado".to_owned() } else { format!("{n} selecionados") };
+                            ui.label(RichText::new(txt).size(12.5).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let go = egui::Button::new(RichText::new(format!("Revisar {n}")).color(Color32::WHITE))
+                                    .fill(BTN_PRIMARY)
+                                    .min_size(vec2(84.0, 26.0));
+                                let can = !self.batch_agent.is_empty();
+                                if ui.add_enabled(can, go).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    batch_go = true;
+                                }
+                                egui::ComboBox::from_id_salt("batch_agent")
+                                    .selected_text(if can { self.batch_agent.as_str() } else { "sem IA" })
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for a in &self.config.review.agents {
+                                            ui.selectable_value(&mut self.batch_agent, a.name.clone(), &a.name);
+                                        }
+                                    });
+                            });
+                        });
+                    });
+                ui.painter().hline(bar.response.rect.x_range(), bar.response.rect.top(), Stroke::new(1.0, BORDER));
+            }
+        }
+
         // Sections of the current tab; only "Apontamentos" has two (with titled headers).
         let sections: Vec<Section> = match self.tab {
             Tab::Mine => vec![Section::plain(&snap.mine)],
@@ -352,7 +622,12 @@ impl GhApp {
         };
 
         let mut clicked: Option<String> = None;
+        // (PR, anchor) when a card's "Revisar" button is clicked.
+        let mut review_clicked: Option<(PullRequest, Pos2)> = None;
         let mut toggled: Option<(u8, String)> = None;
+        // Selection mode: one PR checked/unchecked, or a whole group (its selectable PRs).
+        let mut check_one: Option<String> = None;
+        let mut check_group: Option<(Vec<String>, bool)> = None;
         let mut drag_start: Option<(u8, String, f32)> = None;
         // (section, new visible order, dropped owner) when a held group is released.
         let mut dropped: Option<(u8, Vec<String>, String)> = None;
@@ -405,8 +680,20 @@ impl GhApp {
                     for (owner, prs) in &groups {
                         let label =
                             if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios" } else { owner.as_str() };
-                        let open = single || self.expanded.contains(&(tab, si, owner.clone()));
-                        let sense = if single { Sense::click() } else { Sense::click_and_drag() };
+                        // Selecting: every group open, header (un)checks the group, no dragging.
+                        let open = single || sel_mode || self.expanded.contains(&(tab, si, owner.clone()));
+                        let sense = if single || sel_mode { Sense::click() } else { Sense::click_and_drag() };
+                        let pickable: Vec<&str> = prs
+                            .iter()
+                            .filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running()))
+                            .map(|p| p.url.as_str())
+                            .collect();
+                        let n_on = pickable.iter().filter(|u| self.selected.contains(**u)).count();
+                        let check = sel_mode.then_some(match n_on {
+                            0 => Check::Off,
+                            n if n == pickable.len() => Check::On,
+                            _ => Check::Partial,
+                        });
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
 
                         // Slide to the new position (relative to the content, so scrolling is not animated).
@@ -425,24 +712,45 @@ impl GhApp {
                             let hover = resp.hovered() && !reordering;
                             let style = HeaderStyle {
                                 open: open && !reordering,
-                                grip: hover && !single,
+                                grip: hover && !single && !sel_mode,
                                 bg: hover.then_some(SURFACE),
                                 divider: true,
+                                check,
                             };
                             paint_group_header(ui.painter(), at, label, prs.len(), style);
                         }
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() && !single {
+                        if resp.clicked() && sel_mode {
+                            // All checked -> uncheck the group; otherwise check all of it.
+                            let on = n_on < pickable.len();
+                            check_group = Some((pickable.iter().map(|u| u.to_string()).collect(), on));
+                        } else if resp.clicked() && !single {
                             toggled = Some((si, owner.clone()));
                         }
-                        if resp.drag_started() && !single {
+                        if resp.drag_started() && !single && !sel_mode {
                             let dy = pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
                             drag_start = Some((si, owner.clone(), dy));
                         }
                         if open && !reordering {
                             for pr in prs {
-                                if pr_row(ui, pr, sec.badge, now, true).clicked() {
-                                    clicked = Some(pr.url.clone());
+                                let rec = self.reviews.get(&pr.url);
+                                let pickable = !rec.is_some_and(|r| r.running());
+                                // "Revisar" in the review tab, unless a review is queued/running.
+                                let button = tab == Tab::Review && !sel_mode && pickable;
+                                let check = sel_mode.then(|| match (pickable, self.selected.contains(&pr.url)) {
+                                    (false, _) => Check::Disabled,
+                                    (true, true) => Check::On,
+                                    (true, false) => Check::Off,
+                                });
+                                match pr_row(ui, pr, sec.badge, now, rec.map(review_pill), button, check) {
+                                    RowAction::Open if sel_mode => {
+                                        if pickable {
+                                            check_one = Some(pr.url.clone());
+                                        }
+                                    }
+                                    RowAction::Open => clicked = Some(pr.url.clone()),
+                                    RowAction::Review(r) => review_clicked = Some(((*pr).clone(), r.left_bottom())),
+                                    RowAction::None => {}
                                 }
                             }
                         }
@@ -470,7 +778,7 @@ impl GhApp {
                         p.add(shadow.as_shape(card, 6));
                         p.rect_filled(card, 6, SURFACE);
                         p.rect_stroke(card, 6, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
-                        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false };
+                        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
                         paint_group_header(p, card, label, count, style);
                     }
                 }
@@ -504,15 +812,97 @@ impl GhApp {
             }
         }
 
+        if let Some(url) = check_one
+            && !self.selected.remove(&url)
+        {
+            self.selected.insert(url);
+        }
+        if let Some((urls, on)) = check_group {
+            for u in urls {
+                if on {
+                    self.selected.insert(u);
+                } else {
+                    self.selected.remove(&u);
+                }
+            }
+        }
+        if batch_go {
+            // In list order.
+            let urls: Vec<String> = self
+                .snapshot
+                .iter()
+                .flat_map(|s| &s.review_requested)
+                .filter(|p| self.selected.contains(&p.url))
+                .map(|p| p.url.clone())
+                .collect();
+            let agent = self.batch_agent.clone();
+            self.selecting = false;
+            self.selected.clear();
+            self.enqueue_reviews(urls, &agent);
+        }
+
         if retry {
             self.error = None;
             self.refresh();
         }
+        if let Some((pr, at)) = review_clicked {
+            match self.config.review.agents.as_slice() {
+                [] => self.notice = Some(("Configure uma IA em Configurações › Revisão com IA.".into(), t_now + 5.0)),
+                [one] => {
+                    let name = one.name.clone();
+                    self.enqueue_reviews(vec![pr.url], &name);
+                }
+                _ => self.picker = Some((pr.url, at)),
+            }
+        }
+        self.picker_ui(ui);
         if let Some(url) = clicked
             && let Err(e) = platform::open_url(&url)
         {
             let t = ui.input(|i| i.time);
             self.notice = Some((e, t + 5.0));
+        }
+    }
+
+    /// Dropdown with the configured AIs, under the clicked "Revisar" button.
+    fn picker_ui(&mut self, ui: &mut Ui) {
+        let Some((url, at)) = self.picker.clone() else { return };
+        if self.tab != Tab::Review {
+            self.picker = None;
+            return;
+        }
+        let mut chosen: Option<Agent> = None;
+        let area = egui::Area::new(ui.scope_id().with("review_picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + vec2(0.0, 4.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(6)
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label(RichText::new("Revisar com").size(11.5).color(MUTED));
+                        for agent in &self.config.review.agents {
+                            let item = egui::Button::new(RichText::new(&agent.name).size(13.0).color(TEXT))
+                                .frame(false)
+                                .min_size(vec2(ui.available_width(), 24.0));
+                            if ui.add(item).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                chosen = Some(agent.clone());
+                            }
+                        }
+                    });
+            });
+        if let Some(agent) = chosen {
+            self.picker = None;
+            self.enqueue_reviews(vec![url], &agent.name);
+        } else if ui.input(|i| {
+            // Geometric test: `contains_pointer` is false over the items drawn on top of the area.
+            i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| area.response.rect.contains(p))
+        }) {
+            self.picker = None;
         }
     }
 
@@ -552,11 +942,33 @@ impl GhApp {
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, BORDER_MUTED));
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            // Page switch: repositories | AI review.
+            Frame::new().inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 8, bottom: 0 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (ai, text) in [(false, "Repositórios"), (true, "Revisão com IA")] {
+                        let on = s.ai_page == ai;
+                        let color = if on { TEXT } else { MUTED };
+                        let r = ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(color)).sense(Sense::click()));
+                        if on {
+                            ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 3.0, Stroke::new(2.0, TAB_ACTIVE));
+                        }
+                        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            s.ai_page = ai;
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            hline_full(ui, BORDER_MUTED);
+            if s.ai_page {
+                ai_settings_ui(ui, &mut s.draft.review);
+                return;
+            }
             Frame::new()
                 .inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 10, bottom: 6 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Repositórios").font(semibold(13.0)).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let n = s.draft.repos.len();
                             let txt = if n == 1 { "1 selecionado".to_owned() } else { format!("{n} selecionados") };
@@ -644,6 +1056,9 @@ impl eframe::App for GhApp {
     /// Runs every frame, and also while minimized when the worker calls `request_repaint`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.time = ctx.input(|i| i.time);
+        self.drain_reviews(self.time);
+        self.pump(ctx);
 
         let (focused, minimized) = ctx.input(|i| {
             let v = i.viewport();
@@ -677,7 +1092,11 @@ impl eframe::App for GhApp {
         ui.painter().rect_filled(full, 0, CANVAS);
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            if self.selecting {
+                self.selecting = false;
+            } else {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
         }
 
         let header = egui::Panel::top("header")
@@ -696,6 +1115,12 @@ impl eframe::App for GhApp {
                 }
                 SettingsAction::Save => {
                     s.draft.refresh_minutes = s.draft.refresh_minutes.clamp(1, 60);
+                    let r = &mut s.draft.review;
+                    for a in &mut r.agents {
+                        a.name = a.name.trim().to_owned();
+                        a.command = a.command.trim().to_owned();
+                    }
+                    r.agents.retain(|a| !a.name.is_empty() && !a.command.is_empty());
                     match s.draft.save() {
                         Ok(()) => {
                             self.config = s.draft.clone();
@@ -940,6 +1365,53 @@ fn tab_button(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) ->
     resp
 }
 
+/// Settings page "Revisão com IA": agents, Herdr space, working folder and prompt.
+fn ai_settings_ui(ui: &mut Ui, r: &mut review::ReviewConfig) {
+    let field = |ui: &mut Ui, title: &str, hint: &str| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).size(11.5).color(MUTED));
+        }
+    };
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 4)).show(ui, |ui| {
+            field(ui, "IAs", "Nome e comando que inicia a IA (Claude Code ou Codex).");
+            let mut remove = None;
+            for (i, a) in r.agents.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut a.name).hint_text("nome").desired_width(96.0));
+                    let w = ui.available_width() - 34.0;
+                    ui.add(egui::TextEdit::singleline(&mut a.command).hint_text("comando").desired_width(w));
+                    if icon_button(ui, Icon::Close, "Remover").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                r.agents.remove(i);
+            }
+            if link_button(ui, "+ Adicionar IA").clicked() {
+                r.agents.push(Agent { name: String::new(), command: String::new() });
+            }
+
+            field(ui, "Revisões simultâneas", "As demais esperam na fila.");
+            ui.add(egui::DragValue::new(&mut r.max_parallel).range(1..=10).speed(0.1));
+
+            field(ui, "Space do Herdr", "Nome do space onde as revisões abrem (precisa estar aberto).");
+            ui.add(egui::TextEdit::singleline(&mut r.space).desired_width(f32::INFINITY));
+            field(ui, "Pasta de trabalho", "Onde a IA inicia; a skill de revisão precisa estar disponível nela.");
+            ui.add(egui::TextEdit::singleline(&mut r.cwd).hint_text(r"C:\caminho\da\pasta").desired_width(f32::INFINITY));
+            field(ui, "Prompt", "Use {url}, {repo} e {number}.");
+            ui.add(egui::TextEdit::multiline(&mut r.prompt).desired_rows(5).desired_width(f32::INFINITY));
+            if link_button(ui, "Restaurar prompt padrão").clicked() {
+                r.prompt = review::DEFAULT_PROMPT.into();
+            }
+            ui.add_space(8.0);
+        });
+    });
+}
+
 fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.add(
         egui::Label::new(RichText::new(text).size(12.0).color(ACCENT)).sense(Sense::click()),
@@ -955,8 +1427,41 @@ fn repo_checkbox(ui: &mut Ui, on: &mut bool, name: &str) {
     ui.add(egui::Checkbox::new(on, RichText::new(name).size(13.0).color(TEXT)));
 }
 
-/// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), optional threads badge.
-fn pr_row(ui: &mut Ui, pr: &PullRequest, badge: Option<Color32>, now: i64, separator: bool) -> egui::Response {
+/// Review thread -> UI.
+enum ReviewMsg {
+    /// Terminal address, or why it could not start.
+    Started(Result<String, String>),
+    Finished(review::Progress),
+}
+
+/// Pill for the last AI review: running, reviewed or failed, with local date/time.
+fn review_pill(r: &review::Record) -> (String, Color32) {
+    match r.finished_at {
+        None if r.queued => (format!("na fila · {}", r.agent), MUTED),
+        None => (format!("em revisão · {}", r.agent), ACCENT),
+        Some(at) if r.failed => (format!("falhou · {}", platform::local_datetime(at)), DANGER),
+        Some(at) => (format!("revisado · {}", platform::local_datetime(at)), OPEN),
+    }
+}
+
+enum RowAction {
+    None,
+    Open,
+    /// "Revisar" clicked; the button's rect (to anchor the AI picker).
+    Review(Rect),
+}
+
+/// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), then pills
+/// (open threads, last AI review), and optionally a "Revisar" button.
+fn pr_row(
+    ui: &mut Ui,
+    pr: &PullRequest,
+    badge: Option<Color32>,
+    now: i64,
+    review: Option<(String, Color32)>,
+    button: bool,
+    check: Option<Check>,
+) -> RowAction {
     let p = ui.painter().clone();
     let width = ui.available_width();
     let (pad_y, dot_col) = (10.0, 16.0);
@@ -968,47 +1473,82 @@ fn pr_row(ui: &mut Ui, pr: &PullRequest, badge: Option<Color32>, now: i64, separ
     // The owner is shown by the group header; keep only the repo name here.
     let repo = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(_, r)| r);
     let meta_g = p.layout_job(elided_job(format!("{repo} #{}", pr.number), small, MUTED, meta_w, 1));
-    let title_w = (width - text_x - PAD_X).max(20.0);
+    let btn_g = button
+        .then(|| p.layout_no_wrap("Revisar".into(), FontId::proportional(12.0), TEXT));
+    let btn_size = btn_g.as_ref().map(|g| g.size() + vec2(18.0, 8.0));
+    let title_w = (width - text_x - PAD_X - btn_size.map_or(0.0, |s| s.x + 10.0)).max(20.0);
     let title_g = p.layout_job(elided_job(pr.title.clone(), FontId::proportional(14.0), TEXT, title_w, 2));
-    let badge = badge.filter(|_| pr.open_threads > 0);
-    let badge_g = badge.map(|c| p.layout_no_wrap(threads_label(pr.open_threads), FontId::proportional(11.5), c));
+    let pills: Vec<_> = badge
+        .filter(|_| pr.open_threads > 0)
+        .map(|c| (threads_label(pr.open_threads), c))
+        .into_iter()
+        .chain(review)
+        .map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c))
+        .collect();
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
-    let badge_h = badge_g.as_ref().map_or(0.0, |g| g.size().y + 4.0 + 6.0);
-    let h = pad_y + meta_h + 3.0 + title_g.size().y + badge_h + pad_y;
+    let badge_h = pills.first().map_or(0.0, |(g, _)| g.size().y + 4.0 + 6.0);
+    let title_h = title_g.size().y.max(btn_size.map_or(0.0, |s| s.y));
+    let h = pad_y + meta_h + 3.0 + title_h + badge_h + pad_y;
 
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+    // Registered after the row, so it wins the click when the pointer is on it.
+    let btn = btn_size.map(|s| {
+        let r = Rect::from_min_size(pos2(rect.right() - PAD_X - s.x, rect.top() + pad_y + meta_h + 3.0), s);
+        (r, ui.interact(r, resp.id.with("review"), Sense::click()))
+    });
     if !ui.is_rect_visible(rect) {
-        return resp;
+        return RowAction::None;
     }
-    if resp.hovered() {
+    if resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered()) {
         p.rect_filled(rect, 0, SURFACE);
+    }
+    if let (Some((r, b)), Some(g)) = (&btn, btn_g) {
+        let hot = b.hovered();
+        p.rect_filled(*r, 6, if hot { BORDER } else { CANVAS });
+        p.rect_stroke(*r, 6, Stroke::new(1.0, if hot { ACCENT } else { BORDER }), StrokeKind::Inside);
+        p.galley(r.center() - g.size() / 2.0, g, TEXT);
     }
 
     let mut y = rect.top() + pad_y;
-    let dot_color = if pr.is_draft { MUTED } else { OPEN };
-    p.circle_filled(pos2(rect.left() + PAD_X + 4.0, y + meta_h / 2.0), 4.0, dot_color);
+    let dot = pos2(rect.left() + PAD_X + 4.0, y + meta_h / 2.0);
+    match check {
+        Some(c) => paint_check(&p, dot, c),
+        None => {
+            p.circle_filled(dot, 4.0, if pr.is_draft { MUTED } else { OPEN });
+        }
+    }
     p.galley(pos2(rect.left() + text_x, y), meta_g, MUTED);
     p.galley(pos2(rect.right() - PAD_X - time_g.size().x, y), time_g, MUTED);
     y += meta_h + 3.0;
 
-    let title_h = title_g.size().y;
     p.galley(pos2(rect.left() + text_x, y), title_g, TEXT);
     y += title_h;
 
-    if let (Some(g), Some(c)) = (badge_g, badge) {
+    if !pills.is_empty() {
         y += 6.0;
-        let pill = Rect::from_min_size(pos2(rect.left() + text_x, y), g.size() + vec2(14.0, 4.0));
-        p.rect_filled(pill, 10, c.gamma_multiply(0.1));
-        p.rect_stroke(pill, 10, Stroke::new(1.0, c.gamma_multiply(0.6)), StrokeKind::Inside);
-        p.galley(pill.min + vec2(7.0, 2.0), g, c);
+        let mut x = rect.left() + text_x;
+        for (g, c) in pills {
+            let pill = Rect::from_min_size(pos2(x, y), g.size() + vec2(14.0, 4.0));
+            p.rect_filled(pill, 10, c.gamma_multiply(0.1));
+            p.rect_stroke(pill, 10, Stroke::new(1.0, c.gamma_multiply(0.6)), StrokeKind::Inside);
+            p.galley(pill.min + vec2(7.0, 2.0), g, c);
+            x = pill.right() + 6.0;
+        }
     }
 
-    if separator {
-        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER_MUTED));
+    if let Some((r, b)) = btn
+        && b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Revisar com IA").clicked()
+    {
+        return RowAction::Review(r);
     }
     let tooltip = if pr.is_draft { format!("{} (rascunho)", pr.title) } else { pr.title.clone() };
-    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(tooltip)
+    if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(tooltip).clicked() {
+        RowAction::Open
+    } else {
+        RowAction::None
+    }
 }
 
 /// Section title inside a tab: colored accent bar + title + hint + count.
@@ -1040,11 +1580,46 @@ struct HeaderStyle {
     bg: Option<Color32>,
     /// Bottom divider line (off for the floating card).
     divider: bool,
+    /// Selection mode: group checkbox instead of the chevron.
+    check: Option<Check>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Off,
+    Partial,
+    On,
+    /// Not selectable (review queued or running).
+    Disabled,
+}
+
+/// 12 px checkbox centered on `c`.
+fn paint_check(p: &egui::Painter, c: Pos2, state: Check) {
+    let r = Rect::from_center_size(c, vec2(12.0, 12.0));
+    match state {
+        Check::On | Check::Partial => {
+            p.rect_filled(r, 3, ACCENT);
+            let s = Stroke::new(1.6, CANVAS);
+            if state == Check::On {
+                p.line_segment([c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5)], s);
+                p.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], s);
+            } else {
+                p.line_segment([c + vec2(-3.0, 0.0), c + vec2(3.0, 0.0)], s);
+            }
+        }
+        Check::Off => {
+            p.rect_stroke(r, 3, Stroke::new(1.2, MUTED), StrokeKind::Inside);
+        }
+        Check::Disabled => {
+            p.rect_filled(r, 3, BORDER_MUTED);
+            p.rect_stroke(r, 3, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        }
+    }
 }
 
 /// Paints a collapsible owner header (chevron + name + count pill) into `rect`.
 fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, style: HeaderStyle) {
-    let HeaderStyle { open, grip, bg, divider } = style;
+    let HeaderStyle { open, grip, bg, divider, check } = style;
     let width = rect.width();
     if let Some(bg) = bg {
         p.rect_filled(rect, 0, bg);
@@ -1060,12 +1635,16 @@ fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, 
         }
     }
     let c = pos2(rect.left() + PAD_X + 4.0, rect.center().y);
+    if let Some(state) = check {
+        paint_check(p, c, state);
+    } else {
     let tri = if open {
         vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
     } else {
         vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
     };
     p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
+    }
 
     let count_g = p.layout_no_wrap(count.to_string(), FontId::proportional(11.5), TEXT);
     let pill_w = (count_g.size().x + 12.0).max(20.0);

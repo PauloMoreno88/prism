@@ -177,6 +177,41 @@ pub fn trim_memory() {
     }
 }
 
+/// `dd/mm HH:MM` in the local time zone (UTC when the conversion is unavailable).
+pub fn local_datetime(unix: i64) -> String {
+    #[cfg(windows)]
+    // SAFETY: plain value structs passed by pointer to stack locals.
+    unsafe {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        // FILETIME: 100 ns intervals since 1601-01-01.
+        let ticks = (unix + 11_644_473_600) as u64 * 10_000_000;
+        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        {
+            return format!("{:02}/{:02} {:02}:{:02}", local.wDay, local.wMonth, local.wHour, local.wMinute);
+        }
+    }
+    let (secs, days) = (unix.rem_euclid(86_400), unix.div_euclid(86_400));
+    let (_, m, d) = civil_from_days(days);
+    format!("{d:02}/{m:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+/// Days since 1970-01-01 -> (year, month, day) (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 /// Clamp that never panics: if the range is empty (panel larger than area), pins to `lo`.
 fn clamp_or_lo(v: i32, lo: i32, hi: i32) -> i32 {
     if hi < lo { lo } else { v.clamp(lo, hi) }
@@ -261,6 +296,15 @@ pub fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // 2024-02-29 (leap day) and 2026-12-08.
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_795), (2026, 12, 8));
+        assert_eq!(local_datetime(0).len(), "dd/mm HH:MM".len());
+    }
 
     const SIZE: (i32, i32) = (380, 560);
     // 1920x1080 monitor with a 48 px taskbar at the bottom.
