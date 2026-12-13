@@ -1,8 +1,11 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
-use crate::config::Config;
+use crate::clickup::{self, Task};
+use crate::config::{Config, Source};
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
+use crate::reminders::{self, Reminder, Reminders};
+use crate::toast;
 use crate::review::{self, Agent};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
@@ -11,6 +14,7 @@ use eframe::egui::{
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -58,6 +62,8 @@ const SEMIBOLD: &str = "semibold";
 const HEADER_H: f32 = 34.0;
 const ANIM: f32 = 0.16;
 const PAD_X: f32 = 14.0;
+/// Drag/settle "section" id of the ClickUp list (GitHub sections are 0 and 1).
+const TASKS_SI: u8 = 100;
 
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
@@ -68,6 +74,8 @@ enum Tab {
     Mine,
     Review,
     Threads,
+    /// The ClickUp list (not a GitHub tab; keys its groups and animations).
+    Tasks,
 }
 
 /// A block of PRs inside a tab.
@@ -89,8 +97,40 @@ struct Settings {
     draft: Config,
     search: String,
     save_error: Option<String>,
-    /// false = repositories, true = "Revisão com IA".
-    ai_page: bool,
+    page: Page,
+    /// New ClickUp token typed by the user (never shown back), and "remove" pressed.
+    token: String,
+    remove_token: bool,
+}
+
+/// Inline create/edit form of the Lembretes side (R16).
+struct RemForm {
+    /// None = new reminder.
+    editing: Option<u64>,
+    action: String,
+    minutes: u32,
+    /// "Personalizado" chosen instead of a preset.
+    custom: bool,
+    /// Focus the text field on the next frame (just opened).
+    focus: bool,
+}
+
+/// What a reminder card asked for.
+#[derive(Debug, Clone, Copy)]
+enum RemAction {
+    Check(u64),
+    Snooze(u64, u32),
+    Discard(u64),
+    Edit(u64),
+    Toggle(u64),
+    Delete(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Repos,
+    Ai,
+    ClickUp,
 }
 
 enum SettingsAction {
@@ -115,6 +155,30 @@ pub struct GhApp {
     repos: Option<Vec<RepoInfo>>,
     repos_loading: bool,
     repos_error: Option<String>,
+
+    /// ClickUp side: last tasks, refresh state, whether a token is stored, workspaces.
+    tasks: Option<clickup::Tasks>,
+    tasks_loading: bool,
+    tasks_error: Option<String>,
+    has_token: bool,
+    teams: Option<Result<Vec<clickup::Team>, String>>,
+
+    /// Lembretes side (docs/SPEC-reminders.md): reminders and their state (persisted).
+    reminders: Reminders,
+    /// Global switch (R2): on at every start, never persisted.
+    rem_on: bool,
+    rem_form: Option<RemForm>,
+    /// "Descartar tudo" waiting for confirmation (R9).
+    rem_confirm: bool,
+    /// Toast clicks, delivered from a system thread.
+    toast_rx: Receiver<toast::Action>,
+    toast_sink: toast::Sink,
+    /// Next instant (unix s) the scheduler has work, watched by the ticker thread.
+    rem_deadline: Arc<AtomicI64>,
+    /// Taskbar attention mark last applied (None = apply again).
+    badge: Option<bool>,
+    /// The panel is being restored by a toast click: place it at the last anchor, not the cursor.
+    toast_open: bool,
 
     /// Transient message (e.g. failure opening the browser) and its expiry (`input.time`).
     notice: Option<(String, f64)>,
@@ -169,6 +233,34 @@ impl GhApp {
         setup_fonts(&cc.egui_ctx);
 
         let (review_tx, review_rx) = mpsc::channel();
+        let has_token = platform::read_secret(clickup::CRED_TARGET).is_some();
+
+        // Reminders start from zero at every launch (Q6), with the global switch on (R2).
+        let mut rems = Reminders::load();
+        rems.arm_all(unix_now());
+        let (toast_tx, toast_rx) = mpsc::channel();
+        let ctx = cc.egui_ctx.clone();
+        let toast_sink: toast::Sink = Arc::new(move |a| {
+            let _ = toast_tx.send(a);
+            ctx.request_repaint();
+        });
+        let toast_err = toast::register().err();
+        // Toasts left by a previous run have no live click handler.
+        toast::clear_all();
+        // Wakes the UI (also while hidden) when the scheduler has something due.
+        let rem_deadline = Arc::new(AtomicI64::new(i64::MAX));
+        {
+            let (deadline, ctx) = (rem_deadline.clone(), cc.egui_ctx.clone());
+            let _ = std::thread::Builder::new().name("reminders".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if unix_now() >= deadline.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
         let mut app = Self {
             config,
             cmd_tx,
@@ -182,7 +274,22 @@ impl GhApp {
             repos: None,
             repos_loading: false,
             repos_error: None,
-            notice: None,
+            has_token,
+            tasks: None,
+            // The worker starts by refreshing both sides.
+            tasks_loading: has_token,
+            tasks_error: None,
+            teams: None,
+            reminders: rems,
+            rem_on: true,
+            rem_form: None,
+            rem_confirm: false,
+            toast_rx,
+            toast_sink,
+            rem_deadline,
+            badge: None,
+            toast_open: false,
+            notice: toast_err.map(|e| (e, 8.0)),
             expanded: HashSet::new(),
             drag: None,
             settle: None,
@@ -245,11 +352,136 @@ impl GhApp {
         self.send(Command::LoadRepos);
     }
 
+    fn refresh_tasks(&mut self) {
+        if self.has_token && !self.tasks_loading {
+            self.tasks_loading = true;
+            self.send(Command::RefreshTasks);
+        }
+    }
+
     fn open_settings(&mut self) {
-        self.settings = Some(Settings { draft: self.config.clone(), search: String::new(), save_error: None, ai_page: false });
+        self.open_settings_at(Page::Repos);
+    }
+
+    fn open_settings_at(&mut self, page: Page) {
+        self.settings = Some(Settings {
+            draft: self.config.clone(),
+            search: String::new(),
+            save_error: None,
+            page,
+            token: String::new(),
+            remove_token: false,
+        });
         if self.repos.is_none() && !self.repos_loading {
             self.load_repos();
         }
+        if self.has_token {
+            self.teams = None;
+            self.send(Command::LoadTeams);
+        }
+    }
+
+    /// Persists the side shown (C1).
+    fn set_source(&mut self, source: Source) {
+        if self.config.source != source {
+            self.config.source = source;
+            self.selecting = false;
+            if let Err(e) = self.config.save() {
+                self.notice = Some((e, self.time + 5.0));
+            }
+        }
+    }
+
+    fn save_reminders(&mut self) {
+        if let Err(e) = self.reminders.save() {
+            self.notice = Some((e, self.time + 8.0));
+        }
+    }
+
+    fn show_toast(&mut self, id: u64) {
+        let Some(r) = self.reminders.get(id) else { return };
+        if let Err(e) = toast::show(id, &reminders::toast_body(&r.action, r.pending), &self.toast_sink) {
+            self.notice = Some((e, self.time + 8.0));
+        }
+    }
+
+    /// Applies toast clicks and runs the scheduler; every frame, also while hidden.
+    fn run_reminders(&mut self, ctx: &egui::Context) {
+        let now = unix_now();
+        while let Ok(a) = self.toast_rx.try_recv() {
+            match a {
+                toast::Action::Open => {
+                    self.settings = None;
+                    self.set_source(Source::Reminders);
+                    self.toast_open = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                toast::Action::Done(id) => self.apply_rem(RemAction::Check(id)),
+                toast::Action::Snooze(id, m) => self.apply_rem(RemAction::Snooze(id, m)),
+            }
+        }
+        let before = self.reminders.next_deadline();
+        let fire = self.reminders.tick(now, self.rem_on);
+        for id in &fire {
+            self.show_toast(*id);
+        }
+        let deadline = self.reminders.next_deadline();
+        if !fire.is_empty() || deadline != before {
+            self.save_reminders();
+        }
+        self.rem_deadline.store(deadline.unwrap_or(i64::MAX), Ordering::Relaxed);
+        // A new tick marks the button again even if it already was.
+        let want = self.reminders.pending_count() > 0;
+        if let Some(h) = self.hwnd
+            && (self.badge != Some(want) || !fire.is_empty())
+        {
+            self.badge = Some(want);
+            toast::set_attention(h, want);
+        }
+    }
+
+    /// Card and toast actions (R7–R11).
+    fn apply_rem(&mut self, a: RemAction) {
+        let now = unix_now();
+        let r = &mut self.reminders;
+        match a {
+            RemAction::Check(id) => {
+                r.check(id, now);
+                toast::remove(id);
+            }
+            // The toast stays in the Action Center while snoozed (R8).
+            RemAction::Snooze(id, m) => r.snooze(id, m, now),
+            RemAction::Discard(id) => {
+                r.discard(id);
+                toast::remove(id);
+            }
+            RemAction::Edit(id) => {
+                if let Some(it) = r.get(id) {
+                    self.rem_form = Some(RemForm {
+                        editing: Some(id),
+                        action: it.action.clone(),
+                        minutes: it.interval_min,
+                        custom: !reminders::PRESETS_MIN.contains(&it.interval_min),
+                        focus: true,
+                    });
+                }
+                return;
+            }
+            RemAction::Toggle(id) => {
+                if let Some(on) = r.get(id).map(|it| !it.enabled) {
+                    r.set_enabled(id, on, self.rem_on, now);
+                }
+            }
+            RemAction::Delete(id) => {
+                r.remove(id);
+                toast::remove(id);
+                if self.rem_form.as_ref().is_some_and(|f| f.editing == Some(id)) {
+                    self.rem_form = None;
+                }
+            }
+        }
+        self.save_reminders();
     }
 
     /// Queues AI reviews of these PRs; `pump` starts them as slots free up.
@@ -403,6 +635,17 @@ impl GhApp {
                     self.repos_loading = false;
                     self.repos_error = None;
                 }
+                Event::TasksLoading => self.tasks_loading = true,
+                Event::Tasks(t) => {
+                    self.tasks = Some(t);
+                    self.tasks_loading = false;
+                    self.tasks_error = None;
+                }
+                Event::TasksError(e) => {
+                    self.tasks_loading = false;
+                    self.tasks_error = Some(e);
+                }
+                Event::Teams(t) => self.teams = Some(t),
                 Event::Error(e) => {
                     // A refresh always announces itself with `Loading`; LoadRepos does not.
                     if !self.loading && self.repos_loading {
@@ -443,6 +686,10 @@ impl GhApp {
         if stale || self.error.is_some() {
             self.refresh();
         }
+        let stale = self.tasks.as_ref().is_none_or(|t| unix_now() - t.fetched_at > 60);
+        if stale || self.tasks_error.is_some() {
+            self.refresh_tasks();
+        }
     }
 
     // ------------------------------------------------------------------ UI
@@ -451,7 +698,14 @@ impl GhApp {
         ui.horizontal(|ui| {
             ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
             ui.add_space(2.0);
-            ui.label(RichText::new("Pull requests").font(semibold(16.0)).color(TEXT));
+            let counts = [
+                self.snapshot.as_ref().map(|s| s.mine.len() + s.review_requested.len()),
+                self.tasks.as_ref().filter(|_| self.has_token).map(|t| t.items.len()),
+                Some(self.reminders.pending_count()),
+            ];
+            if let Some(src) = source_switch(ui, self.config.source, counts) {
+                self.set_source(src);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icon_button(ui, Icon::Close, "Sair").clicked() {
@@ -464,23 +718,38 @@ impl GhApp {
                         self.open_settings();
                     }
                 }
-                if self.loading {
+                let source = self.config.source;
+                let clickup = source == Source::ClickUp;
+                if source == Source::Reminders {
+                    // Nothing to fetch.
+                } else if (clickup && self.tasks_loading) || (!clickup && self.loading) {
                     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                     spinner(ui, rect.shrink(7.0), MUTED);
                 } else if icon_button(ui, Icon::Refresh, "Atualizar").clicked() {
-                    self.refresh();
+                    if clickup {
+                        self.refresh_tasks();
+                    } else {
+                        self.refresh();
+                    }
                 }
             });
         });
 
-        let status = if self.loading {
-            "Atualizando…".to_owned()
-        } else if let Some(s) = &self.snapshot {
-            updated_label(unix_now(), s.fetched_at)
-        } else if self.error.is_some() {
-            "Falha ao atualizar".to_owned()
-        } else {
-            String::new()
+        let source = self.config.source;
+        let (loading, fetched, failed) = match source {
+            Source::ClickUp => (self.tasks_loading, self.tasks.as_ref().map(|t| t.fetched_at), self.tasks_error.is_some()),
+            _ => (self.loading, self.snapshot.as_ref().map(|s| s.fetched_at), self.error.is_some()),
+        };
+        let status = match (loading, fetched) {
+            _ if source == Source::Reminders => match (self.rem_on, self.reminders.next_deadline()) {
+                (false, _) => "Lembretes desligados".to_owned(),
+                (true, Some(at)) => format!("Ligado · próximo às {}", hhmm(at)),
+                (true, None) => "Ligado".to_owned(),
+            },
+            (true, _) => "Atualizando…".to_owned(),
+            (false, Some(at)) => updated_label(unix_now(), at),
+            (false, None) if failed => "Falha ao atualizar".to_owned(),
+            _ => String::new(),
         };
         ui.add_space(-4.0);
         ui.horizontal(|ui| {
@@ -495,7 +764,7 @@ impl GhApp {
             }
         });
 
-        if self.settings.is_none() {
+        if self.settings.is_none() && source == Source::GitHub {
             ui.add_space(4.0);
             let counts = self.snapshot.as_ref().map(|s| {
                 [s.mine.len(), s.review_requested.len(), s.threads_on_mine.len() + s.threads_started.len()]
@@ -511,6 +780,7 @@ impl GhApp {
                     if tab_button(ui, label, count, self.tab == tab).clicked() {
                         self.tab = tab;
                         self.selecting = false;
+                        self.picker = None;
                     }
                 }
             });
@@ -664,7 +934,8 @@ impl GhApp {
 
         // Sections of the current tab; only "Apontamentos" has two (with titled headers).
         let sections: Vec<Section> = match self.tab {
-            Tab::Mine => vec![Section::plain(&snap.mine)],
+            // `Tasks` is never a GitHub tab.
+            Tab::Mine | Tab::Tasks => vec![Section::plain(&snap.mine)],
             Tab::Review => vec![Section::plain(&snap.review_requested)],
             Tab::Threads => vec![
                 Section {
@@ -680,7 +951,7 @@ impl GhApp {
             ],
         };
         let empty_hint = match self.tab {
-            Tab::Mine => "Você não tem PRs abertos.",
+            Tab::Mine | Tab::Tasks => "Você não tem PRs abertos.",
             Tab::Review => "Nenhuma revisão pendente.",
             Tab::Threads => "Nenhum apontamento em aberto.",
         };
@@ -716,136 +987,73 @@ impl GhApp {
                         section_header(ui, title, hint, sec.items.len(), color);
                     }
                     let si = si as u8;
-                    let mut groups = group_by_owner(sec.items, &snap.viewer, &self.config.group_order);
-                    let single = groups.len() == 1;
-                    let held = self.drag.as_ref().filter(|d| d.0 == si && !single);
-                    let settling = self.settle.as_ref().filter(|s| s.0 == si && t_now < s.2 && !single);
-                    // The lifted group: held under the pointer, or gliding into its slot after the drop.
-                    let lifted = held.map(|d| d.1.as_str()).or(settling.map(|s| s.1.as_str()));
-                    // While reordering, groups show collapsed so every slot has the same height.
-                    let reordering = lifted.is_some();
-                    let groups_top = ui.cursor().top();
-                    let ctx = ui.ctx().clone();
-
-                    // Live preview: move the held group to the slot under the pointer.
-                    if let (Some((_, owner, grab_dy)), Some(pos)) = (held, pointer)
-                        && let Some(from) = groups.iter().position(|(o, _)| o == owner)
-                    {
-                        let g = groups.remove(from);
-                        let slot = ((pos.y - grab_dy - groups_top) / HEADER_H + 0.5).floor().max(0.0) as usize;
-                        groups.insert(slot.min(groups.len()), g);
-                        ctx.set_cursor_icon(CursorIcon::Grabbing);
-                        if released {
-                            dropped = Some((si, groups.iter().map(|(o, _)| o.clone()).collect(), owner.clone()));
-                        }
-                    }
-
-                    let mut ghost: Option<(Rect, &str, usize)> = None;
-                    for (owner, prs) in &groups {
-                        let label =
-                            if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios" } else { owner.as_str() };
-                        // Selecting: every group open, header (un)checks the group, no dragging.
-                        let open = single || sel_mode || self.expanded.contains(&(tab, si, owner.clone()));
-                        let sense = if single || sel_mode { Sense::click() } else { Sense::click_and_drag() };
-                        let pickable: Vec<&str> = prs
-                            .iter()
-                            .filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running()))
-                            .map(|p| p.url.as_str())
-                            .collect();
-                        let n_on = pickable.iter().filter(|u| self.selected.contains(**u)).count();
-                        let check = sel_mode.then_some(match n_on {
-                            0 => Check::Off,
-                            n if n == pickable.len() => Check::On,
-                            _ => Check::Partial,
+                    let mut groups: Vec<Group<PullRequest>> = group_by_owner(sec.items, &snap.viewer, &self.config.group_order)
+                        .into_iter()
+                        .map(|(owner, prs)| {
+                            let label =
+                                if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios".to_owned() } else { owner.clone() };
+                            let n_pick = prs.iter().filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running())).count();
+                            let n_on = prs.iter().filter(|p| self.selected.contains(&p.url)).count();
+                            let check = sel_mode.then_some(match n_on {
+                                0 => Check::Off,
+                                n if n == n_pick => Check::On,
+                                _ => Check::Partial,
+                            });
+                            Group { key: owner, label, items: prs, check }
+                        })
+                        .collect();
+                    let cx = GroupCtx {
+                        id: (tab, si),
+                        held: self.drag.as_ref().filter(|d| d.0 == si).map(|d| (d.1.as_str(), d.2)),
+                        settling: self.settle.as_ref().filter(|s| s.0 == si && t_now < s.2).map(|s| s.1.as_str()),
+                        sel_mode,
+                        released,
+                        pointer,
+                    };
+                    let is_open = |k: &str| self.expanded.contains(&(tab, si, k.to_owned()));
+                    let ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, pr| {
+                        let rec = self.reviews.get(&pr.url);
+                        let pickable = !rec.is_some_and(|r| r.running());
+                        // "Revisar" in the mine and review tabs, unless a review is queued/running.
+                        let button = matches!(tab, Tab::Mine | Tab::Review) && !sel_mode && pickable;
+                        let check = sel_mode.then(|| match (pickable, self.selected.contains(&pr.url)) {
+                            (false, _) => Check::Disabled,
+                            (true, true) => Check::On,
+                            (true, false) => Check::Off,
                         });
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
-
-                        // Slide to the new position (relative to the content, so scrolling is not animated).
-                        let rel = rect.top() - groups_top;
-                        let id = ui.scope_id().with(("group", tab, si, owner.as_str()));
-                        let shown = ctx.animate_value_with_time(id, rel, if reordering { ANIM } else { 0.0 });
-                        let at = rect.translate(vec2(0.0, shown - rel));
-
-                        if lifted == Some(owner.as_str()) {
-                            // Empty slot where the lifted group will land.
-                            let s = rect.shrink2(vec2(CARD_MX, 3.0));
-                            ui.painter().rect_filled(s, CARD_R, ACCENT.gamma_multiply(0.06));
-                            ui.painter().rect_stroke(s, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
-                            ghost = Some((rect, label, prs.len()));
-                        } else if ui.is_rect_visible(at) {
-                            let hover = resp.hovered() && !reordering;
-                            let style = HeaderStyle {
-                                open: open && !reordering,
-                                grip: hover && !single && !sel_mode,
-                                bg: hover.then_some(CARD),
-                                divider: false,
-                                check,
-                            };
-                            paint_group_header(ui.painter(), at, label, prs.len(), style);
-                        }
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() && sel_mode {
-                            // All checked -> uncheck the group; otherwise check all of it.
-                            let on = n_on < pickable.len();
-                            check_group = Some((pickable.iter().map(|u| u.to_string()).collect(), on));
-                        } else if resp.clicked() && !single {
-                            toggled = Some((si, owner.clone()));
-                        }
-                        if resp.drag_started() && !single && !sel_mode {
-                            let dy = pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
-                            drag_start = Some((si, owner.clone(), dy));
-                        }
-                        if open && !reordering {
-                            for pr in prs {
-                                let rec = self.reviews.get(&pr.url);
-                                let pickable = !rec.is_some_and(|r| r.running());
-                                // "Revisar" in the review tab, unless a review is queued/running.
-                                let button = tab == Tab::Review && !sel_mode && pickable;
-                                let check = sel_mode.then(|| match (pickable, self.selected.contains(&pr.url)) {
-                                    (false, _) => Check::Disabled,
-                                    (true, true) => Check::On,
-                                    (true, false) => Check::Off,
-                                });
-                                let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
-                                extra.extend(rec.map(review_pill));
-                                match pr_row(ui, pr, sec.badge, now, extra, button, check) {
-                                    RowAction::Open if sel_mode => {
-                                        if pickable {
-                                            check_one = Some(pr.url.clone());
-                                        }
-                                    }
-                                    RowAction::Open => clicked = Some(pr.url.clone()),
-                                    RowAction::Review(r) => review_clicked = Some(((*pr).clone(), r.left_bottom())),
-                                    RowAction::None => {}
+                        let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
+                        extra.extend(rec.map(review_pill));
+                        match pr_row(ui, pr, sec.badge, now, extra, button, check) {
+                            RowAction::Open if sel_mode => {
+                                if pickable {
+                                    check_one = Some(pr.url.clone());
                                 }
                             }
+                            RowAction::Open => clicked = Some(pr.url.clone()),
+                            RowAction::Review(r) => review_clicked = Some((pr.clone(), r.left_bottom())),
+                            RowAction::None => {}
                         }
+                    });
+                    if let Some(k) = ev.toggled {
+                        toggled = Some((si, k));
                     }
-
-                    // Lifted card on top: follows the pointer while held, then glides into its slot.
-                    if let Some((slot, label, count)) = ghost {
-                        let holding = held.is_some() && !released;
-                        let max_y = (groups.len() as f32 - 1.0) * HEADER_H;
-                        let target = match (held, pointer) {
-                            (Some((_, _, dy)), Some(pos)) if holding => (pos.y - dy - groups_top).clamp(0.0, max_y),
-                            _ => slot.top() - groups_top,
-                        };
-                        let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", tab, si)), target, if holding { 0.0 } else { ANIM });
-                        let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", tab, si)), holding, 0.12);
-                        let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
-                            .shrink2(vec2(CARD_MX - 4.0 * lift, 1.0));
-                        let p = ui.painter();
-                        let shadow = egui::Shadow {
-                            offset: [0, (2.0 + 4.0 * lift) as i8],
-                            blur: (6.0 + 14.0 * lift) as u8,
-                            spread: 0,
-                            color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
-                        };
-                        p.add(shadow.as_shape(card, CARD_R));
-                        p.rect_filled(card, CARD_R, SURFACE);
-                        p.rect_stroke(card, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
-                        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
-                        paint_group_header(p, card, label, count, style);
+                    if let Some((k, dy)) = ev.drag_start {
+                        drag_start = Some((si, k, dy));
+                    }
+                    if let Some((order, k)) = ev.dropped {
+                        dropped = Some((si, order, k));
+                    }
+                    // Selecting: the header (un)checks the group's selectable PRs.
+                    if let Some(g) = ev.header_clicked.and_then(|k| groups.iter().find(|g| g.key == k)) {
+                        let pickable: Vec<String> = g
+                            .items
+                            .iter()
+                            .filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running()))
+                            .map(|p| p.url.clone())
+                            .collect();
+                        // All checked -> uncheck the group; otherwise check all of it.
+                        let on = !pickable.iter().all(|u| self.selected.contains(u));
+                        check_group = Some((pickable, on));
                     }
                 }
             });
@@ -930,10 +1138,280 @@ impl GhApp {
         }
     }
 
+    /// ClickUp side: open tasks assigned to the user, grouped by stage (C3–C12).
+    fn tasks_ui(&mut self, ui: &mut Ui) {
+        if !self.has_token {
+            let open = centered(ui, |ui| {
+                ui.label(RichText::new("ClickUp não configurado").size(14.0).color(TEXT));
+                ui.label(RichText::new("Configure o token do ClickUp nas Configurações.").size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.button("Abrir configurações").clicked()
+            });
+            if open {
+                self.open_settings_at(Page::ClickUp);
+            }
+            return;
+        }
+        let Some(tasks) = &self.tasks else {
+            let retry = match &self.tasks_error {
+                Some(err) if err == clickup::MSG_PICK_TEAM => {
+                    let open = centered(ui, |ui| {
+                        ui.label(RichText::new(err).size(13.0).color(TEXT));
+                        ui.add_space(8.0);
+                        ui.button("Abrir configurações").clicked()
+                    });
+                    if open {
+                        self.open_settings_at(Page::ClickUp);
+                    }
+                    false
+                }
+                Some(err) => error_state(ui, err),
+                None => {
+                    centered(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        spinner(ui, rect, MUTED);
+                        ui.label(RichText::new("Carregando…").size(12.0).color(MUTED));
+                    });
+                    false
+                }
+            };
+            if retry {
+                self.tasks_error = None;
+                self.refresh_tasks();
+            }
+            return;
+        };
+
+        let mut retry = false;
+        if let Some(err) = &self.tasks_error {
+            // Stale data + discreet banner.
+            Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(DANGER)).truncate()).on_hover_text(err);
+                retry = link_button(ui, "Tentar novamente").clicked();
+            });
+        }
+
+        const SI: u8 = 0;
+        let mut clicked: Option<String> = None;
+        let mut ev = GroupEvents::default();
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer = ui.ctx().pointer_interact_pos();
+        let t_now = ui.input(|i| i.time);
+        if tasks.items.is_empty() {
+            centered(ui, |ui| {
+                ui.label(RichText::new("Nada por aqui").size(14.0).color(TEXT));
+                ui.label(RichText::new("Nenhuma tarefa pendente.").size(12.0).color(MUTED));
+            });
+        } else {
+            let now = unix_now();
+            ScrollArea::vertical().id_salt(Tab::Tasks).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let mut groups: Vec<Group<Task>> =
+                    group_by_stage(&tasks.items, &tasks.stages, &self.config.clickup.stage_order)
+                        .into_iter()
+                        .map(|(key, items)| {
+                            let label = if key.is_empty() { "Sem etapa".to_owned() } else { key.clone() };
+                            Group { key, label, items, check: None }
+                        })
+                        .collect();
+                let cx = GroupCtx {
+                    id: (Tab::Tasks, SI),
+                    held: self.drag.as_ref().filter(|d| d.0 == TASKS_SI).map(|d| (d.1.as_str(), d.2)),
+                    settling: self.settle.as_ref().filter(|s| s.0 == TASKS_SI && t_now < s.2).map(|s| s.1.as_str()),
+                    sel_mode: false,
+                    released,
+                    pointer,
+                };
+                // Stage groups start open; the set holds the collapsed ones.
+                let is_open = |k: &str| !self.expanded.contains(&(Tab::Tasks, SI, k.to_owned()));
+                ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, t| {
+                    if task_row(ui, t, now) {
+                        clicked = Some(t.url.clone());
+                    }
+                });
+            });
+        }
+        if let Some((k, dy)) = ev.drag_start {
+            self.drag = Some((TASKS_SI, k, dy));
+        } else if released {
+            self.drag = None;
+        }
+        if let Some(s) = &self.settle {
+            if t_now >= s.2 {
+                self.settle = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(s.2 - t_now));
+            }
+        }
+        if let Some((visible, key)) = ev.dropped {
+            self.settle = Some((TASKS_SI, key, t_now + ANIM as f64 + 0.05));
+            let order = crate::config::merge_order(&self.config.clickup.stage_order, &visible);
+            if order != self.config.clickup.stage_order {
+                self.config.clickup.stage_order = order;
+                if let Err(e) = self.config.save() {
+                    self.notice = Some((e, t_now + 5.0));
+                }
+            }
+        }
+        if let Some(k) = ev.toggled {
+            let key = (Tab::Tasks, SI, k);
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
+        }
+        if retry {
+            self.tasks_error = None;
+            self.refresh_tasks();
+        }
+        if let Some(url) = clicked
+            && let Err(e) = platform::open_url(&url)
+        {
+            self.notice = Some((e, t_now + 5.0));
+        }
+    }
+
+    /// Lembretes side (R2, R9, R14–R17): switch and actions bar, inline form, cards.
+    fn reminders_ui(&mut self, ui: &mut Ui) {
+        let now = unix_now();
+        let pending = self.reminders.pending_count();
+        Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut on = self.rem_on;
+                if toggle(ui, &mut on).on_hover_text("Desligado, nenhum lembrete dispara").changed() {
+                    self.rem_on = on;
+                    if on {
+                        self.reminders.arm_all(now);
+                    } else {
+                        self.reminders.disarm_all();
+                    }
+                }
+                ui.label(RichText::new("Lembrar").size(13.0).color(if on { TEXT } else { MUTED }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.rem_form.is_none() && link_button(ui, "+ Novo lembrete").clicked() {
+                        self.rem_form = Some(RemForm { editing: None, action: String::new(), minutes: 60, custom: false, focus: true });
+                    }
+                    if pending > 0 {
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Descartar tudo").clicked() {
+                            self.rem_confirm = true;
+                        }
+                    }
+                });
+            });
+            if self.rem_confirm && pending > 0 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let txt = if pending == 1 { "Descartar 1 pendente?".to_owned() } else { format!("Descartar {pending} pendentes?") };
+                    ui.label(RichText::new(txt).size(12.5).color(ATTENTION));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link_button(ui, "Cancelar").clicked() {
+                            self.rem_confirm = false;
+                        }
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Descartar").clicked() {
+                            self.rem_confirm = false;
+                            for id in self.reminders.discard_all() {
+                                toast::remove(id);
+                            }
+                            self.save_reminders();
+                        }
+                    });
+                });
+            } else {
+                self.rem_confirm = false;
+            }
+        });
+        hline_full(ui, BORDER_MUTED);
+
+        if let Some(mut f) = self.rem_form.take() {
+            let mut keep = true;
+            Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let title = if f.editing.is_some() { "Editar lembrete" } else { "Novo lembrete" };
+                ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut f.action)
+                        .hint_text("Ex.: Beber água")
+                        .char_limit(reminders::MAX_ACTION_CHARS)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut f.focus) {
+                    edit.request_focus();
+                }
+                ui.label(RichText::new("Lembrar a cada").size(12.0).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for m in reminders::PRESETS_MIN {
+                        if ui.selectable_label(!f.custom && f.minutes == m, reminders::interval_label(m)).clicked() {
+                            f.minutes = m;
+                            f.custom = false;
+                        }
+                    }
+                    if ui.selectable_label(f.custom, "Personalizado").clicked() {
+                        f.custom = true;
+                    }
+                });
+                if f.custom {
+                    ui.add(egui::DragValue::new(&mut f.minutes).range(1..=reminders::MAX_INTERVAL_MIN).speed(0.5).suffix(" min"));
+                }
+                let action = reminders::clean_action(&f.action);
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save = egui::Button::new(RichText::new("Salvar").color(Color32::WHITE)).fill(BTN_PRIMARY).min_size(vec2(76.0, 26.0));
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.add_enabled(!action.is_empty(), save).clicked() || enter) && !action.is_empty() {
+                        let minutes = f.minutes.clamp(1, reminders::MAX_INTERVAL_MIN);
+                        match f.editing {
+                            Some(id) => self.reminders.edit(id, &action, minutes, self.rem_on, now),
+                            None => {
+                                self.reminders.add(&action, minutes, self.rem_on, now);
+                            }
+                        }
+                        self.save_reminders();
+                        keep = false;
+                    }
+                    if ui.add(egui::Button::new("Cancelar").min_size(vec2(76.0, 26.0))).clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            hline_full(ui, BORDER_MUTED);
+            if keep {
+                self.rem_form = Some(f);
+            }
+        }
+
+        if self.reminders.items.is_empty() {
+            if self.rem_form.is_none() {
+                centered(ui, |ui| {
+                    ui.label(RichText::new("Nenhum lembrete").size(14.0).color(TEXT));
+                    ui.label(RichText::new("Crie o primeiro com + Novo lembrete.").size(12.0).color(MUTED));
+                });
+            }
+            return;
+        }
+        let mut act: Option<RemAction> = None;
+        let rem_on = self.rem_on;
+        ScrollArea::vertical().id_salt("reminders").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(4.0);
+            for r in self.reminders.sorted() {
+                if let Some(a) = reminder_card(ui, r, now, rem_on) {
+                    act = Some(a);
+                }
+            }
+        });
+        if let Some(a) = act {
+            self.apply_rem(a);
+        }
+        // Keep "próximo às" and the cards fresh while visible.
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
+    }
+
     /// Dropdown with the configured AIs, under the clicked "Revisar" button.
     fn picker_ui(&mut self, ui: &mut Ui) {
         let Some((url, at)) = self.picker.clone() else { return };
-        if self.tab != Tab::Review {
+        if !matches!(self.tab, Tab::Mine | Tab::Review) || self.config.source != Source::GitHub {
             self.picker = None;
             return;
         }
@@ -1011,15 +1489,15 @@ impl GhApp {
             // Page switch: repositories | AI review.
             Frame::new().inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 8, bottom: 0 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (ai, text) in [(false, "Repositórios"), (true, "Revisão com IA")] {
-                        let on = s.ai_page == ai;
+                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp")] {
+                        let on = s.page == page;
                         let color = if on { TEXT } else { MUTED };
                         let r = ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(color)).sense(Sense::click()));
                         if on {
                             ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 3.0, Stroke::new(2.0, TAB_ACTIVE));
                         }
                         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            s.ai_page = ai;
+                            s.page = page;
                         }
                         ui.add_space(8.0);
                     }
@@ -1027,9 +1505,10 @@ impl GhApp {
             });
             ui.add_space(4.0);
             hline_full(ui, BORDER_MUTED);
-            if s.ai_page {
-                ai_settings_ui(ui, &mut s.draft.review);
-                return;
+            match s.page {
+                Page::Ai => return ai_settings_ui(ui, &mut s.draft.review),
+                Page::ClickUp => return clickup_settings_ui(ui, s, self.has_token, self.teams.as_ref()),
+                Page::Repos => {}
             }
             Frame::new()
                 .inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 10, bottom: 6 })
@@ -1125,6 +1604,7 @@ impl eframe::App for GhApp {
         self.time = ctx.input(|i| i.time);
         self.drain_reviews(self.time);
         self.pump(ctx);
+        self.run_reminders(ctx);
 
         let (focused, minimized) = ctx.input(|i| {
             let v = i.viewport();
@@ -1150,7 +1630,9 @@ impl eframe::App for GhApp {
         }
         // Restored by clicking the taskbar button.
         if self.prev_minimized == Some(true) && minimized == Some(false) {
-            self.reposition(ctx, platform::cursor_pos());
+            // From a toast the cursor is on the toast, not on our taskbar button.
+            let at = if std::mem::take(&mut self.toast_open) { None } else { platform::cursor_pos() };
+            self.reposition(ctx, at);
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -1160,6 +1642,8 @@ impl eframe::App for GhApp {
         // Just hidden: give memory back to the OS.
         if self.prev_minimized == Some(false) && minimized == Some(true) {
             platform::trim_memory();
+            // Coming to the foreground cleared the taskbar mark: set it again if still pending.
+            self.badge = None;
         }
         if let Some(h) = self.hwnd
             && minimized != Some(true)
@@ -1204,12 +1688,30 @@ impl eframe::App for GhApp {
                         a.command = a.command.trim().to_owned();
                     }
                     r.agents.retain(|a| !a.name.is_empty() && !a.command.is_empty());
-                    match s.draft.save() {
-                        Ok(()) => {
+                    let c = &mut s.draft.clickup;
+                    c.stage_field = c.stage_field.trim().to_owned();
+                    c.done_stage = c.done_stage.trim().to_owned();
+                    let token = s.token.trim().to_owned();
+                    let stored = if s.remove_token {
+                        platform::delete_secret(clickup::CRED_TARGET);
+                        Ok(false)
+                    } else if !token.is_empty() {
+                        platform::write_secret(clickup::CRED_TARGET, &token).map(|()| true)
+                    } else {
+                        Ok(self.has_token)
+                    };
+                    match stored.and_then(|has| s.draft.save().map(|()| has)) {
+                        Ok(has_token) => {
+                            if has_token != self.has_token || !token.is_empty() || s.draft.clickup != self.config.clickup {
+                                self.tasks = None;
+                                self.tasks_error = None;
+                            }
+                            self.has_token = has_token;
                             self.config = s.draft.clone();
                             self.error = None;
                             self.loading = true;
-                            self.send(Command::SetConfig(s.draft));
+                            self.tasks_loading = has_token;
+                            self.send(Command::SetConfig(Box::new(s.draft)));
                         }
                         Err(e) => {
                             s.save_error = Some(e);
@@ -1222,7 +1724,11 @@ impl eframe::App for GhApp {
             // Bottom margin keeps the list clear of the panel's rounded corners.
             egui::CentralPanel::no_frame()
                 .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
-                .show(ui, |ui| self.list_ui(ui));
+                .show(ui, |ui| match self.config.source {
+                    Source::GitHub => self.list_ui(ui),
+                    Source::ClickUp => self.tasks_ui(ui),
+                    Source::Reminders => self.reminders_ui(ui),
+                });
         }
 
         // Transient notice (e.g. browser failed to open).
@@ -1526,6 +2032,292 @@ fn ai_settings_ui(ui: &mut Ui, r: &mut review::ReviewConfig) {
     });
 }
 
+/// Segmented `GitHub n | ClickUp m | Lembretes p` switch (C1, R1); returns the side clicked.
+fn source_switch(ui: &mut Ui, current: Source, counts: [Option<usize>; 3]) -> Option<Source> {
+    let p = ui.painter().clone();
+    let segs: Vec<_> = [(Source::GitHub, "GitHub"), (Source::ClickUp, "ClickUp"), (Source::Reminders, "Lembretes")]
+        .into_iter()
+        .zip(counts)
+        .map(|((src, name), n)| {
+            let on = src == current;
+            let name_g = p.layout_no_wrap(name.into(), if on { semibold(13.0) } else { FontId::proportional(13.0) }, TEXT);
+            let n_g = n.map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.5), MUTED));
+            let w = name_g.size().x + n_g.as_ref().map_or(0.0, |g| g.size().x + 5.0) + 16.0;
+            (src, on, name_g, n_g, w)
+        })
+        .collect();
+    let total = segs.iter().map(|s| s.4).sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
+    p.rect_filled(rect, 8, CARD);
+    p.rect_stroke(rect, 8, Stroke::new(1.0, BORDER_MUTED), StrokeKind::Inside);
+    let mut x = rect.left() + 2.0;
+    let mut picked = None;
+    for (src, on, name_g, n_g, w) in segs {
+        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 4.0));
+        x += w;
+        let resp = ui.interact(r, ui.scope_id().with(("source", src)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        if on {
+            p.rect_filled(r, 6, ACCENT.gamma_multiply(0.28));
+        } else if resp.hovered() {
+            p.rect_filled(r, 6, CARD_HOVER);
+        }
+        let ty = r.center().y - name_g.size().y / 2.0;
+        let name_w = name_g.size().x;
+        p.galley(pos2(r.left() + 8.0, ty), name_g, if on { TEXT } else { MUTED });
+        if let Some(g) = n_g {
+            let gy = r.center().y - g.size().y / 2.0;
+            p.galley(pos2(r.left() + 8.0 + name_w + 5.0, gy), g, MUTED);
+        }
+        if resp.clicked() && !on {
+            picked = Some(src);
+        }
+    }
+    picked
+}
+
+/// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.
+fn clickup_settings_ui(ui: &mut Ui, s: &mut Settings, has_token: bool, teams: Option<&Result<Vec<clickup::Team>, String>>) {
+    let field = |ui: &mut Ui, title: &str, hint: &str| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).size(11.5).color(MUTED));
+        }
+    };
+    let c = &mut s.draft.clickup;
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 4)).show(ui, |ui| {
+            field(ui, "Token", "Token pessoal, em ClickUp › Settings › Apps › API Token. Fica no Gerenciador de Credenciais do Windows.");
+            if has_token && s.remove_token {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Será removido ao salvar").size(12.5).color(ATTENTION));
+                    if link_button(ui, "Desfazer").clicked() {
+                        s.remove_token = false;
+                    }
+                });
+            } else {
+                if has_token {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("configurado ✓").size(12.5).color(OPEN));
+                        if link_button(ui, "Remover").clicked() {
+                            s.remove_token = true;
+                            s.token.clear();
+                        }
+                    });
+                }
+                let hint = if has_token { "colar um novo token para substituir" } else { "pk_…" };
+                ui.add(egui::TextEdit::singleline(&mut s.token).password(true).hint_text(hint).desired_width(f32::INFINITY));
+            }
+
+            field(ui, "Workspace", "");
+            match (has_token, teams) {
+                (false, _) => {
+                    ui.label(RichText::new("Salve o token para listar os workspaces.").size(12.0).color(MUTED));
+                }
+                (true, None) => {
+                    ui.label(RichText::new("Carregando workspaces…").size(12.0).color(MUTED));
+                }
+                (true, Some(Err(e))) => {
+                    ui.label(RichText::new(e).size(12.0).color(DANGER));
+                }
+                (true, Some(Ok(list))) => {
+                    let current = list.iter().find(|t| t.id == c.team_id).map_or("Automático (único workspace)", |t| t.name.as_str());
+                    egui::ComboBox::from_id_salt("clickup_team").selected_text(current).width(ui.available_width() - 8.0).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut c.team_id, String::new(), "Automático (único workspace)");
+                            for t in list {
+                                ui.selectable_value(&mut c.team_id, t.id.clone(), &t.name);
+                            }
+                        },
+                    );
+                }
+            }
+
+            field(ui, "Campo de etapa", "Nome do campo personalizado (lista suspensa) com a etapa do card. Vazio = sem etapas.");
+            ui.add(egui::TextEdit::singleline(&mut c.stage_field).desired_width(f32::INFINITY));
+            field(ui, "Etapa concluída", "Cards nesta etapa não aparecem. Cards fechados nunca aparecem.");
+            ui.add(egui::TextEdit::singleline(&mut c.done_stage).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+        });
+    });
+}
+
+/// One task card: dot + id (and `↳ parent`) + age, title (max 2 rows), due date pill (C7).
+/// Returns true when clicked.
+fn task_row(ui: &mut Ui, t: &Task, now: i64) -> bool {
+    let p = ui.painter().clone();
+    let width = ui.available_width();
+    let (mx, my, pad, pad_y, dot_col) = (CARD_MX, 3.0, 12.0, 10.0, 16.0);
+    let inner_w = width - 2.0 * mx - 2.0 * pad;
+    let small = FontId::proportional(12.0);
+
+    let time_g = p.layout_no_wrap(relative_time(now, t.updated_at), small.clone(), MUTED);
+    let meta_w = (inner_w - dot_col - time_g.size().x - 8.0).max(20.0);
+    let meta = match (&t.parent, &t.parent_name) {
+        (Some(_), Some(name)) => format!("{} · ↳ {name}", t.key),
+        (Some(_), None) => format!("{} · ↳ subtarefa", t.key),
+        _ => t.key.clone(),
+    };
+    let meta_g = p.layout_job(elided_job(meta, small, MUTED, meta_w, 1));
+    let title_g = p.layout_job(elided_job(t.name.clone(), FontId::proportional(14.0), TEXT, inner_w - dot_col, 2));
+    let due = t.due_at.map(|at| {
+        let day = platform::local_datetime(at).split(' ').next().unwrap_or_default().to_owned();
+        if at < now { (format!("atrasada · {day}"), DANGER) } else { (format!("prazo · {day}"), MUTED) }
+    });
+    let pill_g = due.map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c));
+
+    let meta_h = meta_g.size().y.max(time_g.size().y);
+    let pill_h = pill_g.as_ref().map_or(0.0, |(g, _)| g.size().y + 4.0 + 7.0);
+    let card_h = pad_y + meta_h + 3.0 + title_g.size().y + pill_h + pad_y;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, card_h + 2.0 * my), Sense::hover());
+    let card = rect.shrink2(vec2(mx, my));
+    let resp = ui.interact(card, ui.scope_id().with(("task", t.id.as_str())), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let left = card.left() + pad;
+    p.rect_filled(card, CARD_R, if resp.hovered() { CARD_HOVER } else { CARD });
+    p.rect_stroke(card, CARD_R, Stroke::new(1.0, CARD_STROKE), StrokeKind::Inside);
+
+    let mut y = card.top() + pad_y;
+    p.circle_filled(pos2(left + 4.0, y + meta_h / 2.0), 4.0, ACCENT);
+    p.galley(pos2(left + dot_col, y), meta_g, MUTED);
+    p.galley(pos2(card.right() - pad - time_g.size().x, y), time_g, MUTED);
+    y += meta_h + 3.0;
+    let title_h = title_g.size().y;
+    p.galley(pos2(left + dot_col, y), title_g, TEXT);
+    y += title_h;
+    if let Some((g, c)) = pill_g {
+        y += 7.0;
+        let pill = Rect::from_min_size(pos2(left + dot_col, y), g.size() + vec2(14.0, 4.0));
+        p.rect_filled(pill, 10, c.gamma_multiply(0.14));
+        p.galley(pill.min + vec2(7.0, 2.0), g, c);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked()
+}
+
+/// Tasks grouped by stage: dragged order first, then the field's option order, then by name;
+/// tasks without a stage (key "") always last (C5).
+fn group_by_stage<'a>(items: &'a [Task], stages: &[String], order: &[String]) -> Vec<(String, Vec<&'a Task>)> {
+    let mut groups: Vec<(String, Vec<&Task>)> = Vec::new();
+    for t in items {
+        let k = t.stage.clone().unwrap_or_default();
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, v)) => v.push(t),
+            None => groups.push((k, vec![t])),
+        }
+    }
+    groups.sort_by_key(|(k, _)| {
+        let lc = k.to_lowercase();
+        let dragged = order.iter().position(|x| *x == lc).unwrap_or(usize::MAX);
+        let board = stages.iter().position(|s| s == k).unwrap_or(usize::MAX);
+        (k.is_empty(), dragged, board, lc)
+    });
+    groups
+}
+
+/// `HH:MM` local.
+fn hhmm(unix: i64) -> String {
+    platform::local_datetime(unix).split(' ').nth(1).unwrap_or_default().to_owned()
+}
+
+/// Fluent-style on/off switch.
+fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let p = ui.painter();
+    let fill = if *on { ACCENT } else { Color32::TRANSPARENT };
+    p.rect_filled(rect, 9, fill);
+    if !*on {
+        p.rect_stroke(rect, 9, Stroke::new(1.0, MUTED), StrokeKind::Inside);
+    }
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    p.circle_filled(pos2(x, rect.center().y), 5.0, if *on { Color32::WHITE } else { MUTED });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One reminder card (R14): status line + menu, action name, pill + check/snooze/discard.
+fn reminder_card(ui: &mut Ui, r: &Reminder, now: i64, global_on: bool) -> Option<RemAction> {
+    let mut act = None;
+    let status = if !r.enabled {
+        "pausado".to_owned()
+    } else if let Some(until) = r.snoozed_until {
+        format!("adiado até {}", hhmm(until))
+    } else if let (true, Some(next)) = (global_on, r.next_tick) {
+        format!("a cada {} · próximo {}", reminders::interval_label(r.interval_min), hhmm(next))
+    } else {
+        format!("a cada {}", reminders::interval_label(r.interval_min))
+    };
+    let pill = if r.pending > 0 {
+        Some((format!("{}x", r.pending), ATTENTION))
+    } else {
+        let day = |t: i64| platform::local_datetime(t).split(' ').next().unwrap_or_default().to_owned();
+        r.last_done.filter(|&t| day(t) == day(now)).map(|t| (format!("feito {}", hhmm(t)), MUTED))
+    };
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_STROKE))
+        .corner_radius(CARD_R)
+        .inner_margin(Margin { left: 12, right: 8, top: 8, bottom: 8 })
+        .outer_margin(Margin::symmetric(CARD_MX as i8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.horizontal(|ui| {
+                let dot = if r.pending > 0 { ATTENTION } else if r.enabled && global_on { ACCENT } else { MUTED };
+                let (d, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(d.center(), 4.0, dot);
+                ui.add(egui::Label::new(RichText::new(status).size(12.0).color(MUTED)).truncate());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button(RichText::new("…").size(14.0).color(MUTED), |ui| {
+                        if ui.button("Editar").clicked() {
+                            act = Some(RemAction::Edit(r.id));
+                        }
+                        if ui.button(if r.enabled { "Pausar" } else { "Retomar" }).clicked() {
+                            act = Some(RemAction::Toggle(r.id));
+                        }
+                        if ui.button(RichText::new("Excluir").color(DANGER)).clicked() {
+                            act = Some(RemAction::Delete(r.id));
+                        }
+                    });
+                });
+            });
+            ui.add(egui::Label::new(RichText::new(&r.action).size(14.0).color(TEXT)).wrap());
+            ui.horizontal(|ui| {
+                if let Some((text, c)) = pill {
+                    let g = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), c);
+                    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 4.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 10, c.gamma_multiply(0.14));
+                    ui.painter().galley(rect.min + vec2(7.0, 2.0), g, c);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if r.pending > 0 {
+                        let done = egui::Button::new(RichText::new("✓ Feito").size(12.5).color(Color32::WHITE)).fill(BTN_PRIMARY);
+                        if ui.add(done).on_hover_text("Conclui todas as vezes acumuladas").clicked() {
+                            act = Some(RemAction::Check(r.id));
+                        }
+                        ui.menu_button(RichText::new("Adiar ▾").size(12.5), |ui| {
+                            for m in reminders::SNOOZE_MIN {
+                                if ui.button(reminders::interval_label(m)).clicked() {
+                                    act = Some(RemAction::Snooze(r.id, m));
+                                }
+                            }
+                        });
+                        if link_button(ui, "Descartar").on_hover_text("Zera sem marcar como feito").clicked() {
+                            act = Some(RemAction::Discard(r.id));
+                        }
+                    }
+                });
+            });
+        });
+    act
+}
+
 fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.add(
         egui::Label::new(RichText::new(text).size(12.0).color(ACCENT)).sense(Sense::click()),
@@ -1677,6 +2469,147 @@ fn pr_row(
     } else {
         RowAction::None
     }
+}
+
+/// A collapsible, drag-reorderable group of a list (owner of PRs, stage of tasks).
+struct Group<'a, T> {
+    /// Identity (owner login / stage name); also what the persisted order stores.
+    key: String,
+    label: String,
+    items: Vec<&'a T>,
+    /// Selection mode: the group's check state.
+    check: Option<Check>,
+}
+
+/// Shared state for drawing one list of groups.
+struct GroupCtx<'a> {
+    /// Distinguishes lists for animation ids.
+    id: (Tab, u8),
+    /// Group being held: (key, pointer offset from its header top).
+    held: Option<(&'a str, f32)>,
+    /// Group gliding into its slot after a drop.
+    settling: Option<&'a str>,
+    sel_mode: bool,
+    released: bool,
+    pointer: Option<Pos2>,
+}
+
+#[derive(Default)]
+struct GroupEvents {
+    toggled: Option<String>,
+    /// (key, pointer offset) when a header starts being dragged.
+    drag_start: Option<(String, f32)>,
+    /// (new visible order, dropped key) when a held group is released.
+    dropped: Option<(Vec<String>, String)>,
+    /// Header clicked in selection mode.
+    header_clicked: Option<String>,
+}
+
+/// Group headers (click toggles, drag reorders with a live preview and a lifted card) and,
+/// for open groups, their items drawn by `row`.
+fn group_list<T>(
+    ui: &mut Ui,
+    groups: &mut Vec<Group<'_, T>>,
+    cx: &GroupCtx,
+    is_open: &dyn Fn(&str) -> bool,
+    row: &mut dyn FnMut(&mut Ui, &T),
+) -> GroupEvents {
+    let mut ev = GroupEvents::default();
+    let single = groups.len() == 1;
+    let held = cx.held.filter(|_| !single);
+    // The lifted group: held under the pointer, or gliding into its slot after the drop.
+    let lifted = held.map(|h| h.0).or(cx.settling.filter(|_| !single));
+    // While reordering, groups show collapsed so every slot has the same height.
+    let reordering = lifted.is_some();
+    let groups_top = ui.cursor().top();
+    let ctx = ui.ctx().clone();
+
+    // Live preview: move the held group to the slot under the pointer.
+    if let (Some((key, grab_dy)), Some(pos)) = (held, cx.pointer)
+        && let Some(from) = groups.iter().position(|g| g.key == key)
+    {
+        let g = groups.remove(from);
+        let slot = ((pos.y - grab_dy - groups_top) / HEADER_H + 0.5).floor().max(0.0) as usize;
+        groups.insert(slot.min(groups.len()), g);
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        if cx.released {
+            ev.dropped = Some((groups.iter().map(|g| g.key.clone()).collect(), key.to_owned()));
+        }
+    }
+
+    let mut ghost: Option<(Rect, &str, usize)> = None;
+    for g in groups.iter() {
+        // Selecting: every group open, header (un)checks the group, no dragging.
+        let open = single || cx.sel_mode || is_open(&g.key);
+        let sense = if single || cx.sel_mode { Sense::click() } else { Sense::click_and_drag() };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
+
+        // Slide to the new position (relative to the content, so scrolling is not animated).
+        let rel = rect.top() - groups_top;
+        let id = ui.scope_id().with(("group", cx.id, g.key.as_str()));
+        let shown = ctx.animate_value_with_time(id, rel, if reordering { ANIM } else { 0.0 });
+        let at = rect.translate(vec2(0.0, shown - rel));
+
+        if lifted == Some(g.key.as_str()) {
+            // Empty slot where the lifted group will land.
+            let s = rect.shrink2(vec2(CARD_MX, 3.0));
+            ui.painter().rect_filled(s, CARD_R, ACCENT.gamma_multiply(0.06));
+            ui.painter().rect_stroke(s, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
+            ghost = Some((rect, g.label.as_str(), g.items.len()));
+        } else if ui.is_rect_visible(at) {
+            let hover = resp.hovered() && !reordering;
+            let style = HeaderStyle {
+                open: open && !reordering,
+                grip: hover && !single && !cx.sel_mode,
+                bg: hover.then_some(CARD),
+                divider: false,
+                check: g.check,
+            };
+            paint_group_header(ui.painter(), at, &g.label, g.items.len(), style);
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() && cx.sel_mode {
+            ev.header_clicked = Some(g.key.clone());
+        } else if resp.clicked() && !single {
+            ev.toggled = Some(g.key.clone());
+        }
+        if resp.drag_started() && !single && !cx.sel_mode {
+            let dy = cx.pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
+            ev.drag_start = Some((g.key.clone(), dy));
+        }
+        if open && !reordering {
+            for it in &g.items {
+                row(ui, it);
+            }
+        }
+    }
+
+    // Lifted card on top: follows the pointer while held, then glides into its slot.
+    if let Some((slot, label, count)) = ghost {
+        let holding = held.is_some() && !cx.released;
+        let max_y = (groups.len() as f32 - 1.0) * HEADER_H;
+        let target = match (held, cx.pointer) {
+            (Some((_, dy)), Some(pos)) if holding => (pos.y - dy - groups_top).clamp(0.0, max_y),
+            _ => slot.top() - groups_top,
+        };
+        let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", cx.id)), target, if holding { 0.0 } else { ANIM });
+        let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", cx.id)), holding, 0.12);
+        let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
+            .shrink2(vec2(CARD_MX - 4.0 * lift, 1.0));
+        let p = ui.painter();
+        let shadow = egui::Shadow {
+            offset: [0, (2.0 + 4.0 * lift) as i8],
+            blur: (6.0 + 14.0 * lift) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
+        };
+        p.add(shadow.as_shape(card, CARD_R));
+        p.rect_filled(card, CARD_R, SURFACE);
+        p.rect_stroke(card, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
+        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
+        paint_group_header(p, card, label, count, style);
+    }
+    ev
 }
 
 /// Section title inside a tab (Fluent style): colored dot + "Title · n" + hint.
@@ -1934,6 +2867,30 @@ mod tests {
     fn threads_plural() {
         assert_eq!(threads_label(1), "1 thread");
         assert_eq!(threads_label(3), "3 threads");
+    }
+
+    #[test]
+    fn stage_groups_follow_drag_then_board_order_without_stage_last() {
+        let raw = |id: &str, stage: Option<&str>| {
+            let fields = stage.map(|v| {
+                serde_json::json!([{ "name": "Etapa", "value": v, "type_config": { "options": [
+                    { "id": "a", "name": "Dev", "orderindex": 0 },
+                    { "id": "b", "name": "QA", "orderindex": 1 },
+                    { "id": "c", "name": "Review", "orderindex": 2 }
+                ]}}])
+            });
+            serde_json::json!({ "id": id, "name": id, "date_updated": "0", "custom_fields": fields })
+        };
+        let cfg = clickup::ClickUpConfig { stage_field: "Etapa".into(), ..Default::default() };
+        let raw = [raw("1", None), raw("2", Some("c")), raw("3", Some("a")), raw("4", Some("b")), raw("5", Some("a"))];
+        let tasks = clickup::build_tasks(&raw, &cfg);
+        let keys = |order: &[String]| -> Vec<(String, usize)> {
+            group_by_stage(&tasks.items, &tasks.stages, order).into_iter().map(|(k, v)| (k, v.len())).collect()
+        };
+        let k = |v: &[(&str, usize)]| v.iter().map(|(a, n)| (a.to_string(), *n)).collect::<Vec<_>>();
+        assert_eq!(keys(&[]), k(&[("Dev", 2), ("QA", 1), ("Review", 1), ("", 1)]));
+        // A dragged order wins, still with "Sem etapa" last.
+        assert_eq!(keys(&["review".into(), "".into()]), k(&[("Review", 1), ("Dev", 2), ("QA", 1), ("", 1)]));
     }
 
     #[test]

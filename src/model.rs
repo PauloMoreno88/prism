@@ -58,10 +58,14 @@ pub struct RepoInfo {
 /// UI -> worker.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// GitHub only (the timer and `SetConfig` refresh both sides).
     Refresh,
+    RefreshTasks,
+    /// ClickUp workspaces the stored token can see.
+    LoadTeams,
     LoadRepos,
     /// New repo selection / refresh interval; worker re-filters and refetches.
-    SetConfig(crate::config::Config),
+    SetConfig(Box<crate::config::Config>),
     /// Which of these PR urls are merged/closed (to forget their AI reviews).
     CheckClosed(Vec<String>),
 }
@@ -76,6 +80,11 @@ pub enum Event {
     Closed(Vec<String>),
     /// User-facing message (pt-BR). Must never contain the token (S2).
     Error(String),
+    TasksLoading,
+    Tasks(crate::clickup::Tasks),
+    /// Same rules as `Error` (CS1, CS5).
+    TasksError(String),
+    Teams(Result<Vec<crate::clickup::Team>, String>),
 }
 
 pub type RepoSet = BTreeSet<String>;

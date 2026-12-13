@@ -1,8 +1,9 @@
 //! Background thread: owns network access, refreshes periodically.
 
 use crate::config::Config;
-use crate::github;
 use crate::model::{Command, Event};
+use crate::{clickup, github, platform};
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 /// `notify` wakes the UI after each event (e.g. `ctx.request_repaint()`).
@@ -19,7 +20,10 @@ pub fn spawn(
                 let _ = tx.send(e);
                 notify();
             };
-            let mut cmd = Some(Command::Refresh);
+            // ClickUp parent task names (id -> name), kept for the session.
+            let mut parents: HashMap<String, String> = HashMap::new();
+            // None = periodic refresh of both sides (also the first one).
+            let mut cmd: Option<Command> = None;
             loop {
                 match cmd.take() {
                     Some(Command::LoadRepos) => match client().and_then(|c| c.list_repos()) {
@@ -32,17 +36,20 @@ pub fn spawn(
                             send(Event::Closed(closed));
                         }
                     }
+                    Some(Command::LoadTeams) => match clickup_client() {
+                        Some(c) => send(Event::Teams(c.teams())),
+                        None => send(Event::Teams(Ok(Vec::new()))),
+                    },
                     Some(Command::SetConfig(c)) => {
-                        config = c;
-                        cmd = Some(Command::Refresh);
-                        continue;
+                        config = *c;
+                        refresh_github(&config, &send);
+                        refresh_tasks(&config, &mut parents, &send);
                     }
-                    Some(Command::Refresh) | None => {
-                        send(Event::Loading);
-                        match client().and_then(|c| c.fetch_snapshot()) {
-                            Ok(s) => send(Event::Snapshot(github::filter_snapshot(s, &config.repos))),
-                            Err(e) => send(Event::Error(e)),
-                        }
+                    Some(Command::Refresh) => refresh_github(&config, &send),
+                    Some(Command::RefreshTasks) => refresh_tasks(&config, &mut parents, &send),
+                    None => {
+                        refresh_github(&config, &send);
+                        refresh_tasks(&config, &mut parents, &send);
                     }
                 }
                 match rx.recv_timeout(config.refresh_interval()) {
@@ -53,6 +60,29 @@ pub fn spawn(
             }
         })
         .expect("spawn worker");
+}
+
+fn refresh_github(config: &Config, send: &impl Fn(Event)) {
+    send(Event::Loading);
+    match client().and_then(|c| c.fetch_snapshot()) {
+        Ok(s) => send(Event::Snapshot(github::filter_snapshot(s, &config.repos))),
+        Err(e) => send(Event::Error(e)),
+    }
+}
+
+/// Without a token nothing is requested (CA8).
+fn refresh_tasks(config: &Config, parents: &mut HashMap<String, String>, send: &impl Fn(Event)) {
+    let Some(c) = clickup_client() else { return };
+    send(Event::TasksLoading);
+    match c.fetch(&config.clickup, parents) {
+        Ok(t) => send(Event::Tasks(t)),
+        Err(e) => send(Event::TasksError(e)),
+    }
+}
+
+/// Read per cycle from the Credential Manager, never kept beyond the request (CS1).
+fn clickup_client() -> Option<clickup::Client> {
+    platform::read_secret(clickup::CRED_TARGET).map(clickup::Client::new)
 }
 
 /// Token is fetched per cycle from `gh` and never stored (S2).

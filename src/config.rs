@@ -14,6 +14,19 @@ pub struct Config {
     pub group_order: Vec<String>,
     /// "Revisar com IA" (review tab).
     pub review: crate::review::ReviewConfig,
+    /// ClickUp side (the token is in the Credential Manager, not here).
+    pub clickup: crate::clickup::ClickUpConfig,
+    /// Side shown in the panel, remembered across restarts.
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    GitHub,
+    ClickUp,
+    Reminders,
 }
 
 impl Default for Config {
@@ -23,6 +36,8 @@ impl Default for Config {
             refresh_minutes: 5,
             group_order: Vec::new(),
             review: Default::default(),
+            clickup: Default::default(),
+            source: Source::GitHub,
         }
     }
 }
