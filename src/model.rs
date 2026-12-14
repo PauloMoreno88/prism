@@ -48,7 +48,9 @@ pub struct Snapshot {
     pub threads_started: Vec<PullRequest>,
     /// R11a: the user's non-draft PRs reviewed by someone else, with no unresolved thread.
     pub ready_mine: Vec<PullRequest>,
-    /// R11b: other people's non-draft PRs the user reviewed, with no unresolved thread.
+    /// R11b/R11c: other people's non-draft PRs with no unresolved thread that the user reviewed,
+    /// or whose review is requested from the user and someone else already reviewed; R11d: any
+    /// PR the user approved (removed from `review_requested` and `threads_started`).
     pub ready_reviewed: Vec<PullRequest>,
     /// PRs merged in the last 30 days that the user authored or reviewed (task links only).
     pub merged: Vec<PullRequest>,

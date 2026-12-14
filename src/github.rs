@@ -181,10 +181,10 @@ query($mergedMine: String!, $mergedReviewed: String!) {
     nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
   }
   review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
-    nodes { ...Pr }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
   }
   reviewed: search(type: ISSUE, first: 50, query: "is:pr is:open reviewed-by:@me -author:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable } }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
   }
 }
 fragment Pr on PullRequest {
@@ -292,7 +292,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
             let open = count_threads(n, |_| true);
             if open > 0 {
                 threads_on_mine.push(PullRequest { open_threads: open, ..pr.clone() });
-            } else if !pr.is_draft && reviewed_by_other(n, viewer) {
+            } else if !pr.is_draft && reviewed_by_other(n, &pr.author) {
                 // R11a: reviewed by someone else and nothing left open.
                 ready_mine.push(pr.clone());
             }
@@ -300,14 +300,33 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         }
     }
 
-    let review_requested: Vec<PullRequest> =
-        nodes("review")?.iter().filter_map(parse_pr).collect();
+    let mut review_requested = Vec::new();
+    let mut ready_reviewed = Vec::new();
+    for n in nodes("review")? {
+        if let Some(pr) = parse_pr(n) {
+            // R11d: already approved by the viewer -> only "Prontos".
+            if pr.author != viewer && approved_by(n, viewer) {
+                ready_reviewed.push(pr);
+                continue;
+            }
+            // R11c: waiting for the viewer's review, but someone else already reviewed it and
+            // nothing is left open: only approval and merge remain.
+            if !pr.is_draft && pr.author != viewer && reviewed_by_other(n, &pr.author) && count_threads(n, |_| true) == 0 {
+                ready_reviewed.push(pr.clone());
+            }
+            review_requested.push(pr);
+        }
+    }
 
     let mut threads_started = Vec::new();
-    let mut ready_reviewed = Vec::new();
     for n in nodes("reviewed")? {
         if let Some(pr) = parse_pr(n) {
             if pr.author == viewer {
+                continue;
+            }
+            // R11d: approved by the viewer -> only "Prontos", even with threads still open.
+            if approved_by(n, viewer) {
+                ready_reviewed.push(pr);
                 continue;
             }
             // R3b: unresolved threads started by the viewer on someone else's PR.
@@ -358,10 +377,20 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
     Ok(s)
 }
 
-/// Whether someone other than `viewer` left a review (any state) on the PR.
-fn reviewed_by_other(pr: &Value, viewer: &str) -> bool {
+/// Whether `login`'s latest review on the PR is an approval.
+fn approved_by(pr: &Value, login: &str) -> bool {
     pr.pointer("/latestReviews/nodes").and_then(Value::as_array).is_some_and(|rs| {
-        rs.iter().any(|r| r.pointer("/author/login").and_then(Value::as_str).is_some_and(|a| a != viewer))
+        rs.iter().any(|r| {
+            r.pointer("/author/login").and_then(Value::as_str) == Some(login)
+                && r.get("state").and_then(Value::as_str) == Some("APPROVED")
+        })
+    })
+}
+
+/// Whether someone other than `author` (the PR's author) left a review (any state) on the PR.
+fn reviewed_by_other(pr: &Value, author: &str) -> bool {
+    pr.pointer("/latestReviews/nodes").and_then(Value::as_array).is_some_and(|rs| {
+        rs.iter().any(|r| r.pointer("/author/login").and_then(Value::as_str).is_some_and(|a| a != author))
     })
 }
 
@@ -633,6 +662,39 @@ mod tests {
         let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
         assert_eq!(nums(&s.ready_mine), vec![3]);
         assert_eq!(nums(&s.ready_reviewed), vec![23]);
+
+        // R11c: review requested from me; #11 reviewed by bob, nothing open -> ready;
+        // #10 has an open thread -> not; a review only by the author does not count.
+        let mut d = fixture();
+        d["review"]["nodes"][0]["latestReviews"] = review("bob");
+        d["review"]["nodes"][0]["reviewThreads"] = json!({ "nodes": [thread(false, Some("bob"))] });
+        d["review"]["nodes"][1]["latestReviews"] = review("bob");
+        let mut own = pr("org/c", 13, "ann", "2024-01-07T00:00:00Z", vec![]);
+        own["latestReviews"] = review("ann");
+        d["review"]["nodes"].as_array_mut().unwrap().push(own);
+        let s = parse_snapshot(&d).unwrap();
+        assert_eq!(nums(&s.ready_reviewed), vec![11]);
+        assert_eq!(nums(&s.review_requested), vec![13, 11, 10], "still listed in Revisão");
+    }
+
+    #[test]
+    fn r11d_approved_by_me_moves_to_prontos_only() {
+        let approved = |by: &str, state: &str| json!({ "nodes": [ { "author": { "login": by }, "state": state } ] });
+        let mut d = fixture();
+        // #10 in Revisão and #20 in "Que eu fiz" (open threads): both approved by me.
+        d["review"]["nodes"][0]["latestReviews"] = approved("me", "APPROVED");
+        d["reviewed"]["nodes"][0]["latestReviews"] = approved("me", "APPROVED");
+        // #11 approved by bob only (stays in Revisão; also ready by R11c, nothing open);
+        // #21 commented by me: unchanged.
+        d["review"]["nodes"][1]["latestReviews"] = approved("bob", "APPROVED");
+        d["reviewed"]["nodes"][1]["latestReviews"] = approved("me", "COMMENTED");
+        let s = parse_snapshot(&d).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.review_requested), vec![11]);
+        assert!(s.threads_started.is_empty());
+        let mut ready = nums(&s.ready_reviewed);
+        ready.sort();
+        assert_eq!(ready, vec![10, 11, 20]);
     }
 
     #[test]

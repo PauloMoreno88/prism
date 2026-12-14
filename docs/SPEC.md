@@ -50,6 +50,8 @@ A lightweight, secure native Windows app **pinned to the taskbar** like any othe
 | R10 | Minimal dark UI in GitHub style (Primer dark palette: `#0d1117`, `#161b22`, `#30363d`, `#e6edf3`, `#7d8590`, `#4493f8`, `#3fb950`, `#d29922`, `#f85149`); system Segoe UI font. |
 | R11a | "Prontos": the user's non-draft PRs with ≥1 review by someone else and no unresolved thread (also listed in "Meus"). |
 | R11b | "Prontos": other people's non-draft PRs the user reviewed (`reviewed-by:@me`) with no unresolved thread, by anyone. |
+| R11c | "Prontos": other people's non-draft PRs with review requested from the user (directly or via a team) that someone other than the author already reviewed, with no unresolved thread. They stay in "Revisão" too. Section title: "De outras pessoas". |
+| R11d | Other people's open PRs whose latest review by the user is an approval go to "Prontos" › "De outras pessoas" (open threads and drafts included) and leave "Revisão" and "Apontamentos › Que eu fiz" (and so the Home counts). |
 
 ## Security requirements
 | ID | Requirement |

@@ -646,7 +646,7 @@ impl GhApp {
     }
 
     /// Asks the worker for tasks that PRs mention but the user's list lacks (L11): the unknown
-    /// ones, or all of them again when `all` (after a tasks refresh, to keep stages current).
+    /// ones, or all of them again when `all` (after any refresh, to keep stages current).
     fn lookup_others(&mut self, all: bool) {
         let (Some(snap), Some(tasks)) = (&self.snapshot, &self.tasks) else { return };
         if self.lookup_pending || !self.has_token {
@@ -671,7 +671,9 @@ impl GhApp {
                     self.loading = false;
                     self.error = None;
                     self.relink();
-                    self.lookup_others(false);
+                    // Stages of looked-up tasks are refreshed with every GitHub refresh too (⟳ on
+                    // the GitHub side does not reload the user's tasks); one lookup in flight at a time.
+                    self.lookup_others(true);
                 }
                 Event::Closed(urls) => {
                     if !urls.is_empty() {
@@ -1045,7 +1047,7 @@ impl GhApp {
                 },
                 Section {
                     items: &snap.ready_reviewed,
-                    header: Some(("Que revisei", "aprovar e fazer merge")),
+                    header: Some(("De outras pessoas", "aprovar e fazer merge")),
                     badge: None,
                 },
             ],
