@@ -5,7 +5,7 @@
 <h1 align="center">Prism</h1>
 
 <p align="center">
-  Your GitHub pull requests, one click away on the Windows taskbar.
+  Your GitHub pull requests, ClickUp tasks and daily reminders, one click away on the Windows taskbar.
 </p>
 
 ---
@@ -22,20 +22,44 @@ Inside each tab, PRs are grouped by organization/owner (your own repos first). G
 
 ### AI review (optional)
 
-In the **Review** tab, each PR has a **Revisar** button. It starts a coding agent (Claude Code or Codex) in a new tab of a Herdr space, with a prompt asking it to review that PR independently (by default, with a `pr-review` skill). Configure the agents, the Herdr space, the working folder and the prompt in **Settings › Revisão com IA**; with more than one agent, a menu lets you pick which one to use. Several reviews can run at the same time.
+In the **Mine** and **Review** tabs, each PR has a **Revisar** button. It starts a coding agent (Claude Code or Codex) in a new tab of a Herdr space, with a prompt asking it to review that PR independently (by default, with a `pr-review` skill). Configure the agents, the Herdr space, the working folder and the prompt in **Settings › Revisão com IA**; with more than one agent, a menu lets you pick which one to use. Several reviews can run at the same time.
 
 To review many PRs at once, click **Selecionar** in the Review tab, check the PRs (a group header checks the whole group; shortcuts select all or only the not-yet-reviewed ones, drafts excluded), pick the AI in the bottom bar and click **Revisar N**. One agent is started per PR, at most *Revisões simultâneas* at a time (default 3); the others wait in a queue (*na fila*).
 
 Prism follows the agent's terminal and shows the last review on the card, in every tab: *em revisão*, then *revisado* or *falhou* with the local date and time. This history is kept in `%APPDATA%\Prism\reviews.json` and an entry is dropped once its PR is merged or closed.
 
-Agents run without full access: Claude Code with `--permission-mode acceptEdits` and only `gh`, `git`, `bash` and `jq` allowed; Codex with `--approve-for-me`.
+Agents run unattended, with approvals decided automatically instead of asked: Claude Code in auto mode (`--permission-mode auto`), Codex with `--approve-for-me`.
 
-Click a PR to open it in your browser. Click outside the panel (or press `Esc`) and it tucks back into the taskbar.
+### ClickUp tasks (optional)
+
+The **ClickUp** system shows the open tasks assigned to you (subtasks included), grouped by stage like a sprint board. A task is hidden when its status is closed or done (e.g. *Fechado*, *Feito*) or when its stage is the one you mark as done.
+
+Set it up in **Settings › ClickUp**: paste a personal API token (*ClickUp › Settings › Apps › API Token*), pick the workspace if you have more than one, and type the name of the dropdown custom field that holds the stage and the stage that means "done". The token is kept in the **Windows Credential Manager** (entry `Prism/ClickUp`), never in the config file. Each card shows the task id (the custom id when enabled), its parent for subtasks, and the due date (red when overdue); click it to open the task.
+
+### Daily reminders
+
+The **Lembretes** system keeps recurring reminders such as *Beber água, every 1h*. Create one with **+ Novo lembrete** (presets 15m–3h or a custom number of minutes). While the **Lembrar** switch is on (it is on every time Prism starts), each reminder fires on a fixed grid counted from the moment it was switched on: a Windows notification pops up and Prism's taskbar button gets a red attention dot (the number of pending reminders shows on the Home).
+
+If you skip one, the next interval accumulates it: the card and the notification ask for *Faça 2x: Beber água*. On the card, **✓ Feito** clears everything accumulated, **Adiar** snoozes for 5m, 10m, 30m or 1h, and **Descartar** zeroes it without marking it done (**Descartar tudo** does it for every reminder). The notification has the same **Feito** / **Adiar** buttons; it stays on screen until you act, because Windows only delivers those clicks while it is on screen. Nothing fires while Prism is closed or the switch is off, and intervals missed meanwhile are not counted; what was already pending is kept in `%APPDATA%\Prism\reminders.json` until you clear it.
+
+Click a PR to open it in your browser. Click outside the panel and it tucks back into the taskbar; `Esc` goes back to the Home, and on the Home it hides the panel.
+
+### Home
+
+Prism opens on a **Home** with one card per system, so the most important things show at a glance:
+
+| Card | What it shows |
+|---|---|
+| **Lembretes** | On top while something is pending, with **✓ Feito** and **Adiar** right there; otherwise one "tudo em dia · próximo às HH:MM" line at the end |
+| **GitHub** | Tiles for reviews waiting for you (drafts excluded), your PRs with changes requested or conflicts, and open threads; the 3 most urgent PRs |
+| **ClickUp** | Overdue, due today and due this week; a bar of tasks per stage; the 3 tasks due first |
+
+Click a card's title (or a tile) to open that system; `‹ Início` or `Esc` brings you back. A system that is not set up shows a shortcut to its settings.
 
 ## Highlights
 
 - **Native and light** — Rust + [egui](https://github.com/emilk/egui), no WebView. ~5 MB executable, ~1 MB resident memory while hidden.
-- **Read-only and safe** — only GraphQL *queries* are sent to `api.github.com`; the token is never stored or logged; only `https://github.com/` links are opened.
+- **Read-only and safe** — only GraphQL *queries* are sent to `api.github.com` and only `GET` requests to `api.clickup.com`; tokens are never written to files or logs; only `https://github.com/` and `https://app.clickup.com/` links are opened.
 - **No extra login** — reuses your [GitHub CLI](https://cli.github.com/) session (`gh auth token`), with `GITHUB_TOKEN` as a fallback.
 - **You choose the repos** — pick which repositories to watch in the settings screen.
 - **Windows 11 look** — translucent acrylic panel with rounded corners, PRs as cards, GitHub accent colors.
@@ -86,11 +110,18 @@ Settings are stored in `%APPDATA%\Prism\config.json`:
     "prompt": "Use a skill pr-review para revisar de forma independente o PR {url}. ...",
     "space": "skills",
     "cwd": "C:\\path\\to\\skills"
-  }
+  },
+  "clickup": {
+    "team_id": "",
+    "stage_field": "Stage",
+    "done_stage": "Done",
+    "stage_order": []
+  },
+  "source": "github"
 }
 ```
 
-No credentials are ever written to disk.
+No credentials are written to this file: the ClickUp token lives in the Windows Credential Manager.
 
 ## Project structure
 
@@ -104,12 +135,13 @@ src/
   config.rs     settings persistence
   model.rs      shared types and worker messages
   review.rs     AI review: starts an agent in a Herdr space through `hc`
+  clickup.rs    ClickUp: read-only REST calls, task parsing and stage filter
 assets/
   prism.svg     logo source
   icons/        generated icons (app.ico, PNGs, window icon)
 tools/icongen/  renders assets/prism.svg into assets/icons/
 scripts/        install script
-docs/SPEC.md    MVP specification
+docs/           specifications (MVP, ClickUp tasks)
 ```
 
 Regenerate the icons after editing the logo:

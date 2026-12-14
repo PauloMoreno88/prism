@@ -17,10 +17,14 @@ pub struct PullRequest {
     pub is_draft: bool,
     /// Unresolved review threads relevant to the section (0 when not applicable).
     pub open_threads: u32,
-    /// Review decision; only fetched for the user's own PRs.
+    /// Review decision; only fetched for the user's own PRs and the ones they reviewed.
     pub decision: Decision,
-    /// Merge conflict with the base branch; only fetched for the user's own PRs.
+    /// Merge conflict with the base branch; fetched like `decision`.
     pub conflict: bool,
+    /// Head branch name (task links, L1).
+    pub branch: String,
+    /// Already merged (only in `Snapshot::merged`).
+    pub merged: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,6 +46,12 @@ pub struct Snapshot {
     pub threads_on_mine: Vec<PullRequest>,
     /// R3b: other people's PRs with unresolved threads started by the user.
     pub threads_started: Vec<PullRequest>,
+    /// R11a: the user's non-draft PRs reviewed by someone else, with no unresolved thread.
+    pub ready_mine: Vec<PullRequest>,
+    /// R11b: other people's non-draft PRs the user reviewed, with no unresolved thread.
+    pub ready_reviewed: Vec<PullRequest>,
+    /// PRs merged in the last 30 days that the user authored or reviewed (task links only).
+    pub merged: Vec<PullRequest>,
     /// Unix seconds when fetched.
     pub fetched_at: i64,
     /// Login of the authenticated user (repos owned by it are grouped as "mine").
@@ -58,12 +68,18 @@ pub struct RepoInfo {
 /// UI -> worker.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// GitHub only (the timer and `SetConfig` refresh both sides).
     Refresh,
+    RefreshTasks,
+    /// ClickUp workspaces the stored token can see.
+    LoadTeams,
     LoadRepos,
     /// New repo selection / refresh interval; worker re-filters and refetches.
-    SetConfig(crate::config::Config),
+    SetConfig(Box<crate::config::Config>),
     /// Which of these PR urls are merged/closed (to forget their AI reviews).
     CheckClosed(Vec<String>),
+    /// ClickUp tasks by custom id that are not in the user's list (task links, L11).
+    LookupTasks(Vec<String>),
 }
 
 /// Worker -> UI.
@@ -76,6 +92,13 @@ pub enum Event {
     Closed(Vec<String>),
     /// User-facing message (pt-BR). Must never contain the token (S2).
     Error(String),
+    TasksLoading,
+    Tasks(crate::clickup::Tasks),
+    /// Same rules as `Error` (CS1, CS5).
+    TasksError(String),
+    Teams(Result<Vec<crate::clickup::Team>, String>),
+    /// Answer to `LookupTasks`: (key, task if found).
+    TaskLookup(Vec<(String, Option<crate::clickup::Task>)>),
 }
 
 pub type RepoSet = BTreeSet<String>;

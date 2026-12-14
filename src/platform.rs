@@ -305,7 +305,7 @@ pub fn local_datetime(unix: i64) -> String {
 }
 
 /// Days since 1970-01-01 -> (year, month, day) (Howard Hinnant's algorithm).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -355,9 +355,79 @@ pub fn panel_position(cursor: (i32, i32), work: Rect, size: (i32, i32)) -> (i32,
     )
 }
 
-/// S4: only https://github.com/...
+/// Secret from the Windows Credential Manager (generic credential `target`), as UTF-8.
+pub fn read_secret(target: &str) -> Option<String> {
+    #[cfg(windows)]
+    // SAFETY: `t` is a NUL-terminated UTF-16 string; on success `cred` points to a CREDENTIALW
+    // whose blob is `CredentialBlobSize` bytes, copied before `CredFree`.
+    unsafe {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
+        let t = wide(target);
+        let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+        if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) == 0 || cred.is_null() {
+            return None;
+        }
+        let c = &*cred;
+        let bytes = if c.CredentialBlob.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+        };
+        CredFree(cred as *const _);
+        String::from_utf8(bytes).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+/// Stores a secret in the Windows Credential Manager (only this Windows user can read it).
+pub fn write_secret(target: &str, secret: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    // SAFETY: every pointer refers to live buffers that outlive the call.
+    unsafe {
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
+        };
+        let mut t = wide(target);
+        let mut user = wide("Prism");
+        let mut blob = secret.as_bytes().to_vec();
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: t.as_mut_ptr(),
+            UserName: user.as_mut_ptr(),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        if CredWriteW(&cred, 0) != 0 { Ok(()) } else { Err("Não foi possível salvar o token no Windows.".into()) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, secret);
+        Err("não suportado neste sistema".into())
+    }
+}
+
+/// Removes a secret from the Windows Credential Manager (missing is fine).
+pub fn delete_secret(target: &str) {
+    #[cfg(windows)]
+    // SAFETY: `t` is a NUL-terminated UTF-16 string.
+    unsafe {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+        let t = wide(target);
+        CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0);
+    }
+    #[cfg(not(windows))]
+    let _ = target;
+}
+
+/// S4/CS4: only https://github.com/... and https://app.clickup.com/...
 pub fn is_allowed_url(url: &str) -> bool {
-    url.starts_with("https://github.com/")
+    (url.starts_with("https://github.com/") || url.starts_with("https://app.clickup.com/"))
         && !url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
@@ -503,6 +573,14 @@ mod tests {
         ] {
             assert!(!is_allowed_url(url), "should block: {url:?}");
         }
+    }
+
+    #[test]
+    fn clickup_task_urls_allowed() {
+        assert!(is_allowed_url("https://app.clickup.com/t/86abc"));
+        assert!(!is_allowed_url("https://app.clickup.com.evil.io/t/1"));
+        assert!(!is_allowed_url("https://clickup.com/t/1"));
+        assert!(!is_allowed_url("https://app.clickup.com/t/1 x"));
     }
 
     #[test]

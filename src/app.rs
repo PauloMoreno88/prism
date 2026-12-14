@@ -1,16 +1,22 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
-use crate::config::Config;
+use crate::clickup::{self, Task};
+use crate::links::{Alert, Links, PrState as LinkState};
+use crate::home;
+use crate::config::{Config, Source};
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
+use crate::reminders::{self, Reminder, Reminders};
+use crate::toast;
 use crate::review::{self, Agent};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -58,6 +64,8 @@ const SEMIBOLD: &str = "semibold";
 const HEADER_H: f32 = 34.0;
 const ANIM: f32 = 0.16;
 const PAD_X: f32 = 14.0;
+/// Drag/settle "section" id of the ClickUp list (GitHub sections are 0 and 1).
+const TASKS_SI: u8 = 100;
 
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
@@ -68,6 +76,10 @@ enum Tab {
     Mine,
     Review,
     Threads,
+    /// Reviewed PRs with nothing left open: waiting for approval/merge.
+    Ready,
+    /// The ClickUp list (not a GitHub tab; keys its groups and animations).
+    Tasks,
 }
 
 /// A block of PRs inside a tab.
@@ -89,8 +101,40 @@ struct Settings {
     draft: Config,
     search: String,
     save_error: Option<String>,
-    /// false = repositories, true = "Revisão com IA".
-    ai_page: bool,
+    page: Page,
+    /// New ClickUp token typed by the user (never shown back), and "remove" pressed.
+    token: String,
+    remove_token: bool,
+}
+
+/// Inline create/edit form of the Lembretes side (R16).
+struct RemForm {
+    /// None = new reminder.
+    editing: Option<u64>,
+    action: String,
+    minutes: u32,
+    /// "Personalizado" chosen instead of a preset.
+    custom: bool,
+    /// Focus the text field on the next frame (just opened).
+    focus: bool,
+}
+
+/// What a reminder card asked for.
+#[derive(Debug, Clone, Copy)]
+enum RemAction {
+    Check(u64),
+    Snooze(u64, u32),
+    Discard(u64),
+    Edit(u64),
+    Toggle(u64),
+    Delete(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Repos,
+    Ai,
+    ClickUp,
 }
 
 enum SettingsAction {
@@ -110,11 +154,46 @@ pub struct GhApp {
     error: Option<String>,
     tab: Tab,
 
+    /// System shown; None = the Home (not persisted: every launch opens the Home, H1).
+    view: Option<Source>,
+    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp];
+    /// None restarts it from zero on the next frame.
+    anim: [Option<f64>; 3],
     /// Some = settings screen is shown instead of the list.
     settings: Option<Settings>,
     repos: Option<Vec<RepoInfo>>,
     repos_loading: bool,
     repos_error: Option<String>,
+
+    /// ClickUp side: last tasks, refresh state, whether a token is stored, workspaces.
+    tasks: Option<clickup::Tasks>,
+    /// Task ↔ PR links, rebuilt whenever either side changes (SPEC-links).
+    links: Links,
+    /// Tasks outside the user's list mentioned by PRs, by uppercase key (None = not found).
+    others: HashMap<String, Option<Task>>,
+    /// A `LookupTasks` is in flight.
+    lookup_pending: bool,
+    tasks_loading: bool,
+    tasks_error: Option<String>,
+    has_token: bool,
+    teams: Option<Result<Vec<clickup::Team>, String>>,
+
+    /// Lembretes side (docs/SPEC-reminders.md): reminders and their state (persisted).
+    reminders: Reminders,
+    /// Global switch (R2): on at every start, never persisted.
+    rem_on: bool,
+    rem_form: Option<RemForm>,
+    /// "Descartar tudo" waiting for confirmation (R9).
+    rem_confirm: bool,
+    /// Toast clicks, delivered from a system thread.
+    toast_rx: Receiver<toast::Action>,
+    toast_sink: toast::Sink,
+    /// Next instant (unix s) the scheduler has work, watched by the ticker thread.
+    rem_deadline: Arc<AtomicI64>,
+    /// Taskbar attention mark last applied (None = apply again).
+    badge: Option<bool>,
+    /// The panel is being restored by a toast click: place it at the last anchor, not the cursor.
+    toast_open: bool,
 
     /// Transient message (e.g. failure opening the browser) and its expiry (`input.time`).
     notice: Option<(String, f64)>,
@@ -169,6 +248,34 @@ impl GhApp {
         setup_fonts(&cc.egui_ctx);
 
         let (review_tx, review_rx) = mpsc::channel();
+        let has_token = platform::read_secret(clickup::CRED_TARGET).is_some();
+
+        // Reminders start from zero at every launch (Q6), with the global switch on (R2).
+        let mut rems = Reminders::load();
+        rems.arm_all(unix_now());
+        let (toast_tx, toast_rx) = mpsc::channel();
+        let ctx = cc.egui_ctx.clone();
+        let toast_sink: toast::Sink = Arc::new(move |a| {
+            let _ = toast_tx.send(a);
+            ctx.request_repaint();
+        });
+        let toast_err = toast::register().err();
+        // Toasts left by a previous run have no live click handler.
+        toast::clear_all();
+        // Wakes the UI (also while hidden) when the scheduler has something due.
+        let rem_deadline = Arc::new(AtomicI64::new(i64::MAX));
+        {
+            let (deadline, ctx) = (rem_deadline.clone(), cc.egui_ctx.clone());
+            let _ = std::thread::Builder::new().name("reminders".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if unix_now() >= deadline.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
         let mut app = Self {
             config,
             cmd_tx,
@@ -178,11 +285,31 @@ impl GhApp {
             loading: true,
             error: None,
             tab: Tab::Mine,
+            view: None,
+            anim: [None; 3],
             settings: None,
             repos: None,
             repos_loading: false,
             repos_error: None,
-            notice: None,
+            has_token,
+            tasks: None,
+            links: Links::default(),
+            others: HashMap::new(),
+            lookup_pending: false,
+            // The worker starts by refreshing both sides.
+            tasks_loading: has_token,
+            tasks_error: None,
+            teams: None,
+            reminders: rems,
+            rem_on: true,
+            rem_form: None,
+            rem_confirm: false,
+            toast_rx,
+            toast_sink,
+            rem_deadline,
+            badge: None,
+            toast_open: false,
+            notice: toast_err.map(|e| (e, 8.0)),
             expanded: HashSet::new(),
             drag: None,
             settle: None,
@@ -245,11 +372,136 @@ impl GhApp {
         self.send(Command::LoadRepos);
     }
 
+    fn refresh_tasks(&mut self) {
+        if self.has_token && !self.tasks_loading {
+            self.tasks_loading = true;
+            self.send(Command::RefreshTasks);
+        }
+    }
+
     fn open_settings(&mut self) {
-        self.settings = Some(Settings { draft: self.config.clone(), search: String::new(), save_error: None, ai_page: false });
+        self.open_settings_at(Page::Repos);
+    }
+
+    fn open_settings_at(&mut self, page: Page) {
+        self.settings = Some(Settings {
+            draft: self.config.clone(),
+            search: String::new(),
+            save_error: None,
+            page,
+            token: String::new(),
+            remove_token: false,
+        });
         if self.repos.is_none() && !self.repos_loading {
             self.load_repos();
         }
+        if self.has_token {
+            self.teams = None;
+            self.send(Command::LoadTeams);
+        }
+    }
+
+    /// Opens a system, or the Home with None (H1, H4).
+    fn set_view(&mut self, view: Option<Source>) {
+        if self.view != view {
+            self.view = view;
+            self.anim = [None; 3];
+            self.selecting = false;
+            self.picker = None;
+            self.rem_confirm = false;
+        }
+    }
+
+    fn save_reminders(&mut self) {
+        if let Err(e) = self.reminders.save() {
+            self.notice = Some((e, self.time + 8.0));
+        }
+    }
+
+    fn show_toast(&mut self, id: u64) {
+        let Some(r) = self.reminders.get(id) else { return };
+        if let Err(e) = toast::show(id, &reminders::toast_body(&r.action, r.pending), &self.toast_sink) {
+            self.notice = Some((e, self.time + 8.0));
+        }
+    }
+
+    /// Applies toast clicks and runs the scheduler; every frame, also while hidden.
+    fn run_reminders(&mut self, ctx: &egui::Context) {
+        let now = unix_now();
+        while let Ok(a) = self.toast_rx.try_recv() {
+            match a {
+                toast::Action::Open => {
+                    self.settings = None;
+                    self.set_view(Some(Source::Reminders));
+                    self.toast_open = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                toast::Action::Done(id) => self.apply_rem(RemAction::Check(id)),
+                toast::Action::Snooze(id, m) => self.apply_rem(RemAction::Snooze(id, m)),
+            }
+        }
+        let before = self.reminders.next_deadline();
+        let fire = self.reminders.tick(now, self.rem_on);
+        for id in &fire {
+            self.show_toast(*id);
+        }
+        let deadline = self.reminders.next_deadline();
+        if !fire.is_empty() || deadline != before {
+            self.save_reminders();
+        }
+        self.rem_deadline.store(deadline.unwrap_or(i64::MAX), Ordering::Relaxed);
+        // A new tick marks the button again even if it already was.
+        let want = self.reminders.pending_count() > 0;
+        if let Some(h) = self.hwnd
+            && (self.badge != Some(want) || !fire.is_empty())
+        {
+            self.badge = Some(want);
+            toast::set_attention(h, want);
+        }
+    }
+
+    /// Card and toast actions (R7–R11).
+    fn apply_rem(&mut self, a: RemAction) {
+        let now = unix_now();
+        let r = &mut self.reminders;
+        match a {
+            RemAction::Check(id) => {
+                r.check(id, now);
+                toast::remove(id);
+            }
+            // The toast stays in the Action Center while snoozed (R8).
+            RemAction::Snooze(id, m) => r.snooze(id, m, now),
+            RemAction::Discard(id) => {
+                r.discard(id);
+                toast::remove(id);
+            }
+            RemAction::Edit(id) => {
+                if let Some(it) = r.get(id) {
+                    self.rem_form = Some(RemForm {
+                        editing: Some(id),
+                        action: it.action.clone(),
+                        minutes: it.interval_min,
+                        custom: !reminders::PRESETS_MIN.contains(&it.interval_min),
+                        focus: true,
+                    });
+                }
+                return;
+            }
+            RemAction::Toggle(id) => {
+                if let Some(on) = r.get(id).map(|it| !it.enabled) {
+                    r.set_enabled(id, on, self.rem_on, now);
+                }
+            }
+            RemAction::Delete(id) => {
+                r.remove(id);
+                toast::remove(id);
+                if self.rem_form.as_ref().is_some_and(|f| f.editing == Some(id)) {
+                    self.rem_form = None;
+                }
+            }
+        }
+        self.save_reminders();
     }
 
     /// Queues AI reviews of these PRs; `pump` starts them as slots free up.
@@ -364,8 +616,14 @@ impl GhApp {
 
     /// After a refresh: ask GitHub about reviewed PRs no longer listed, to forget merged/closed ones.
     fn check_vanished(&self, snap: &Snapshot) {
-        let listed: HashSet<&str> = [&snap.mine, &snap.review_requested, &snap.threads_on_mine, &snap.threads_started]
-            .into_iter()
+        let listed: HashSet<&str> = [
+            &snap.mine,
+            &snap.review_requested,
+            &snap.threads_on_mine,
+            &snap.threads_started,
+            &snap.ready_reviewed,
+        ]
+        .into_iter()
             .flatten()
             .map(|p| p.url.as_str())
             .collect();
@@ -380,15 +638,40 @@ impl GhApp {
         }
     }
 
+    /// Rebuilds the task ↔ PR links from the current snapshot and tasks.
+    fn relink(&mut self) {
+        let items = self.tasks.as_ref().map_or(&[][..], |t| &t.items[..]);
+        let others = self.others.values().flatten();
+        self.links = Links::build(self.snapshot.as_ref(), items, others, &self.config.clickup.merged_stages());
+    }
+
+    /// Asks the worker for tasks that PRs mention but the user's list lacks (L11): the unknown
+    /// ones, or all of them again when `all` (after a tasks refresh, to keep stages current).
+    fn lookup_others(&mut self, all: bool) {
+        let (Some(snap), Some(tasks)) = (&self.snapshot, &self.tasks) else { return };
+        if self.lookup_pending || !self.has_token {
+            return;
+        }
+        let keys: Vec<String> =
+            crate::links::missing_keys(snap, &tasks.items).into_iter().filter(|k| all || !self.others.contains_key(k)).collect();
+        if !keys.is_empty() {
+            self.lookup_pending = true;
+            self.send(Command::LookupTasks(keys));
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 Event::Loading => self.loading = true,
                 Event::Snapshot(s) => {
+                    self.anim[1] = None;
                     self.check_vanished(&s);
                     self.snapshot = Some(s);
                     self.loading = false;
                     self.error = None;
+                    self.relink();
+                    self.lookup_others(false);
                 }
                 Event::Closed(urls) => {
                     if !urls.is_empty() {
@@ -402,6 +685,27 @@ impl GhApp {
                     self.repos = Some(r);
                     self.repos_loading = false;
                     self.repos_error = None;
+                }
+                Event::TasksLoading => self.tasks_loading = true,
+                Event::Tasks(t) => {
+                    self.anim[2] = None;
+                    self.tasks = Some(t);
+                    self.tasks_loading = false;
+                    self.tasks_error = None;
+                    self.relink();
+                    self.lookup_others(true);
+                }
+                Event::TasksError(e) => {
+                    self.tasks_loading = false;
+                    self.tasks_error = Some(e);
+                }
+                Event::Teams(t) => self.teams = Some(t),
+                Event::TaskLookup(found) => {
+                    self.lookup_pending = false;
+                    for (k, t) in found {
+                        self.others.insert(k.to_uppercase(), t);
+                    }
+                    self.relink();
                 }
                 Event::Error(e) => {
                     // A refresh always announces itself with `Loading`; LoadRepos does not.
@@ -443,15 +747,34 @@ impl GhApp {
         if stale || self.error.is_some() {
             self.refresh();
         }
+        let stale = self.tasks.as_ref().is_none_or(|t| unix_now() - t.fetched_at > 60);
+        if stale || self.tasks_error.is_some() {
+            self.refresh_tasks();
+        }
     }
 
     // ------------------------------------------------------------------ UI
 
     fn header_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
-            ui.add_space(2.0);
-            ui.label(RichText::new("Pull requests").font(semibold(16.0)).color(TEXT));
+            match self.view {
+                None => {
+                    ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Prism").font(semibold(15.0)).color(TEXT));
+                }
+                Some(src) => {
+                    let back = ui
+                        .add(egui::Label::new(RichText::new("‹ Início").size(13.0).color(ACCENT)).sense(Sense::click()))
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if back.clicked() {
+                        self.settings = None;
+                        self.set_view(None);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(source_name(src)).font(semibold(15.0)).color(TEXT));
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icon_button(ui, Icon::Close, "Sair").clicked() {
@@ -464,46 +787,80 @@ impl GhApp {
                         self.open_settings();
                     }
                 }
-                if self.loading {
+                // Home: both fetched systems at once (H2).
+                let (gh, cu) = match self.view {
+                    None => (true, self.has_token),
+                    Some(Source::GitHub) => (true, false),
+                    Some(Source::ClickUp) => (false, true),
+                    Some(Source::Reminders) => (false, false),
+                };
+                if !gh && !cu {
+                    // Nothing to fetch.
+                } else if (gh && self.loading) || (cu && self.tasks_loading) {
                     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                     spinner(ui, rect.shrink(7.0), MUTED);
                 } else if icon_button(ui, Icon::Refresh, "Atualizar").clicked() {
-                    self.refresh();
+                    if gh {
+                        self.refresh();
+                    }
+                    if cu {
+                        self.refresh_tasks();
+                    }
                 }
             });
         });
 
-        let status = if self.loading {
-            "Atualizando…".to_owned()
-        } else if let Some(s) = &self.snapshot {
-            updated_label(unix_now(), s.fetched_at)
-        } else if self.error.is_some() {
-            "Falha ao atualizar".to_owned()
-        } else {
-            String::new()
+        let source = self.view;
+        let (loading, fetched, failed) = match source {
+            Some(Source::ClickUp) => (self.tasks_loading, self.tasks.as_ref().map(|t| t.fetched_at), self.tasks_error.is_some()),
+            _ => (self.loading, self.snapshot.as_ref().map(|s| s.fetched_at), self.error.is_some()),
         };
-        ui.add_space(-4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new(status).size(12.0).color(MUTED));
-            // AI reviews in progress, highlighted like Fluent's "em andamento".
-            let running = self.reviews.values().filter(|r| r.running()).count();
-            if running > 0 {
-                ui.label(RichText::new("·").size(12.0).color(MUTED));
-                let txt = if running == 1 { "1 revisão em andamento".to_owned() } else { format!("{running} revisões em andamento") };
-                ui.label(RichText::new(txt).size(12.0).color(TEAL));
-            }
-        });
+        let status = match (loading, fetched) {
+            // Each Home card shows its own update time.
+            _ if source.is_none() => String::new(),
+            _ if source == Some(Source::Reminders) => match (self.rem_on, self.reminders.next_deadline()) {
+                (false, _) => "Lembretes desligados".to_owned(),
+                (true, Some(at)) => format!("Ligado · próximo às {}", hhmm(at)),
+                (true, None) => "Ligado".to_owned(),
+            },
+            (true, _) => "Atualizando…".to_owned(),
+            (false, Some(at)) => updated_label(unix_now(), at),
+            (false, None) if failed => "Falha ao atualizar".to_owned(),
+            _ => String::new(),
+        };
+        // AI reviews in progress, highlighted like Fluent's "em andamento".
+        let running = self.reviews.values().filter(|r| r.running()).count();
+        if !status.is_empty() || running > 0 {
+            ui.add_space(-4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if !status.is_empty() {
+                    ui.label(RichText::new(&status).size(12.0).color(MUTED));
+                }
+                if running > 0 {
+                    if !status.is_empty() {
+                        ui.label(RichText::new("·").size(12.0).color(MUTED));
+                    }
+                    let txt = if running == 1 { "1 revisão em andamento".to_owned() } else { format!("{running} revisões em andamento") };
+                    ui.label(RichText::new(txt).size(12.0).color(TEAL));
+                }
+            });
+        }
 
-        if self.settings.is_none() {
+        if self.settings.is_none() && source == Some(Source::GitHub) {
             ui.add_space(4.0);
             let counts = self.snapshot.as_ref().map(|s| {
-                [s.mine.len(), s.review_requested.len(), s.threads_on_mine.len() + s.threads_started.len()]
+                [
+                    s.mine.len(),
+                    s.review_requested.len(),
+                    s.threads_on_mine.len() + s.threads_started.len(),
+                    s.ready_mine.len() + s.ready_reviewed.len(),
+                ]
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 for (i, (tab, label)) in
-                    [(Tab::Mine, "Meus"), (Tab::Review, "Revisão"), (Tab::Threads, "Apontamentos")]
+                    [(Tab::Mine, "Meus"), (Tab::Review, "Revisão"), (Tab::Threads, "Apontamentos"), (Tab::Ready, "Prontos")]
                         .into_iter()
                         .enumerate()
                 {
@@ -511,6 +868,7 @@ impl GhApp {
                     if tab_button(ui, label, count, self.tab == tab).clicked() {
                         self.tab = tab;
                         self.selecting = false;
+                        self.picker = None;
                     }
                 }
             });
@@ -662,9 +1020,10 @@ impl GhApp {
             }
         }
 
-        // Sections of the current tab; only "Apontamentos" has two (with titled headers).
+        // Sections of the current tab; "Apontamentos" and "Prontos" have two (with titled headers).
         let sections: Vec<Section> = match self.tab {
-            Tab::Mine => vec![Section::plain(&snap.mine)],
+            // `Tasks` is never a GitHub tab.
+            Tab::Mine | Tab::Tasks => vec![Section::plain(&snap.mine)],
             Tab::Review => vec![Section::plain(&snap.review_requested)],
             Tab::Threads => vec![
                 Section {
@@ -678,11 +1037,24 @@ impl GhApp {
                     badge: Some(ACCENT),
                 },
             ],
+            Tab::Ready => vec![
+                Section {
+                    items: &snap.ready_mine,
+                    header: Some(("Meus PRs", "prontos para merge")),
+                    badge: None,
+                },
+                Section {
+                    items: &snap.ready_reviewed,
+                    header: Some(("Que revisei", "aprovar e fazer merge")),
+                    badge: None,
+                },
+            ],
         };
         let empty_hint = match self.tab {
-            Tab::Mine => "Você não tem PRs abertos.",
+            Tab::Mine | Tab::Tasks => "Você não tem PRs abertos.",
             Tab::Review => "Nenhuma revisão pendente.",
             Tab::Threads => "Nenhum apontamento em aberto.",
+            Tab::Ready => "Nenhum PR pronto para subir.",
         };
 
         let mut clicked: Option<String> = None;
@@ -716,136 +1088,78 @@ impl GhApp {
                         section_header(ui, title, hint, sec.items.len(), color);
                     }
                     let si = si as u8;
-                    let mut groups = group_by_owner(sec.items, &snap.viewer, &self.config.group_order);
-                    let single = groups.len() == 1;
-                    let held = self.drag.as_ref().filter(|d| d.0 == si && !single);
-                    let settling = self.settle.as_ref().filter(|s| s.0 == si && t_now < s.2 && !single);
-                    // The lifted group: held under the pointer, or gliding into its slot after the drop.
-                    let lifted = held.map(|d| d.1.as_str()).or(settling.map(|s| s.1.as_str()));
-                    // While reordering, groups show collapsed so every slot has the same height.
-                    let reordering = lifted.is_some();
-                    let groups_top = ui.cursor().top();
-                    let ctx = ui.ctx().clone();
-
-                    // Live preview: move the held group to the slot under the pointer.
-                    if let (Some((_, owner, grab_dy)), Some(pos)) = (held, pointer)
-                        && let Some(from) = groups.iter().position(|(o, _)| o == owner)
-                    {
-                        let g = groups.remove(from);
-                        let slot = ((pos.y - grab_dy - groups_top) / HEADER_H + 0.5).floor().max(0.0) as usize;
-                        groups.insert(slot.min(groups.len()), g);
-                        ctx.set_cursor_icon(CursorIcon::Grabbing);
-                        if released {
-                            dropped = Some((si, groups.iter().map(|(o, _)| o.clone()).collect(), owner.clone()));
-                        }
-                    }
-
-                    let mut ghost: Option<(Rect, &str, usize)> = None;
-                    for (owner, prs) in &groups {
-                        let label =
-                            if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios" } else { owner.as_str() };
-                        // Selecting: every group open, header (un)checks the group, no dragging.
-                        let open = single || sel_mode || self.expanded.contains(&(tab, si, owner.clone()));
-                        let sense = if single || sel_mode { Sense::click() } else { Sense::click_and_drag() };
-                        let pickable: Vec<&str> = prs
-                            .iter()
-                            .filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running()))
-                            .map(|p| p.url.as_str())
-                            .collect();
-                        let n_on = pickable.iter().filter(|u| self.selected.contains(**u)).count();
-                        let check = sel_mode.then_some(match n_on {
-                            0 => Check::Off,
-                            n if n == pickable.len() => Check::On,
-                            _ => Check::Partial,
+                    let mut groups: Vec<Group<PullRequest>> = group_by_owner(sec.items, &snap.viewer, &self.config.group_order)
+                        .into_iter()
+                        .map(|(owner, prs)| {
+                            let label =
+                                if owner.eq_ignore_ascii_case(&snap.viewer) { "Meus repositórios".to_owned() } else { owner.clone() };
+                            let n_pick = prs.iter().filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running())).count();
+                            let n_on = prs.iter().filter(|p| self.selected.contains(&p.url)).count();
+                            let check = sel_mode.then_some(match n_on {
+                                0 => Check::Off,
+                                n if n == n_pick => Check::On,
+                                _ => Check::Partial,
+                            });
+                            Group { key: owner, label, items: prs, check }
+                        })
+                        .collect();
+                    let cx = GroupCtx {
+                        id: (tab, si),
+                        held: self.drag.as_ref().filter(|d| d.0 == si).map(|d| (d.1.as_str(), d.2)),
+                        settling: self.settle.as_ref().filter(|s| s.0 == si && t_now < s.2).map(|s| s.1.as_str()),
+                        sel_mode,
+                        released,
+                        pointer,
+                    };
+                    let is_open = |k: &str| self.expanded.contains(&(tab, si, k.to_owned()));
+                    let ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, pr| {
+                        let rec = self.reviews.get(&pr.url);
+                        let pickable = !rec.is_some_and(|r| r.running());
+                        // "Revisar" in the mine and review tabs, unless a review is queued/running.
+                        let button = matches!(tab, Tab::Mine | Tab::Review) && !sel_mode && pickable;
+                        let check = sel_mode.then(|| match (pickable, self.selected.contains(&pr.url)) {
+                            (false, _) => Check::Disabled,
+                            (true, true) => Check::On,
+                            (true, false) => Check::Off,
                         });
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
-
-                        // Slide to the new position (relative to the content, so scrolling is not animated).
-                        let rel = rect.top() - groups_top;
-                        let id = ui.scope_id().with(("group", tab, si, owner.as_str()));
-                        let shown = ctx.animate_value_with_time(id, rel, if reordering { ANIM } else { 0.0 });
-                        let at = rect.translate(vec2(0.0, shown - rel));
-
-                        if lifted == Some(owner.as_str()) {
-                            // Empty slot where the lifted group will land.
-                            let s = rect.shrink2(vec2(CARD_MX, 3.0));
-                            ui.painter().rect_filled(s, CARD_R, ACCENT.gamma_multiply(0.06));
-                            ui.painter().rect_stroke(s, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
-                            ghost = Some((rect, label, prs.len()));
-                        } else if ui.is_rect_visible(at) {
-                            let hover = resp.hovered() && !reordering;
-                            let style = HeaderStyle {
-                                open: open && !reordering,
-                                grip: hover && !single && !sel_mode,
-                                bg: hover.then_some(CARD),
-                                divider: false,
-                                check,
-                            };
-                            paint_group_header(ui.painter(), at, label, prs.len(), style);
-                        }
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() && sel_mode {
-                            // All checked -> uncheck the group; otherwise check all of it.
-                            let on = n_on < pickable.len();
-                            check_group = Some((pickable.iter().map(|u| u.to_string()).collect(), on));
-                        } else if resp.clicked() && !single {
-                            toggled = Some((si, owner.clone()));
-                        }
-                        if resp.drag_started() && !single && !sel_mode {
-                            let dy = pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
-                            drag_start = Some((si, owner.clone(), dy));
-                        }
-                        if open && !reordering {
-                            for pr in prs {
-                                let rec = self.reviews.get(&pr.url);
-                                let pickable = !rec.is_some_and(|r| r.running());
-                                // "Revisar" in the review tab, unless a review is queued/running.
-                                let button = tab == Tab::Review && !sel_mode && pickable;
-                                let check = sel_mode.then(|| match (pickable, self.selected.contains(&pr.url)) {
-                                    (false, _) => Check::Disabled,
-                                    (true, true) => Check::On,
-                                    (true, false) => Check::Off,
-                                });
-                                let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
-                                extra.extend(rec.map(review_pill));
-                                match pr_row(ui, pr, sec.badge, now, extra, button, check) {
-                                    RowAction::Open if sel_mode => {
-                                        if pickable {
-                                            check_one = Some(pr.url.clone());
-                                        }
-                                    }
-                                    RowAction::Open => clicked = Some(pr.url.clone()),
-                                    RowAction::Review(r) => review_clicked = Some(((*pr).clone(), r.left_bottom())),
-                                    RowAction::None => {}
+                        let pills = matches!(tab, Tab::Mine | Tab::Ready);
+                        let mut extra = if pills { status_pills(pr) } else { Vec::new() };
+                        extra.extend(rec.map(review_pill));
+                        let tasks = self.links.tasks_of(&pr.url);
+                        let cards = task_pills(tasks);
+                        let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
+                        match pr_row(ui, pr, sec.badge, now, extra, cards, button, check, author) {
+                            RowAction::OpenTask(url) => clicked = Some(url),
+                            RowAction::Open if sel_mode => {
+                                if pickable {
+                                    check_one = Some(pr.url.clone());
                                 }
                             }
+                            RowAction::Open => clicked = Some(pr.url.clone()),
+                            RowAction::Review(r) => review_clicked = Some((pr.clone(), r.left_bottom())),
+                            RowAction::None => {}
                         }
+                    });
+                    if let Some(k) = ev.toggled {
+                        toggled = Some((si, k));
                     }
-
-                    // Lifted card on top: follows the pointer while held, then glides into its slot.
-                    if let Some((slot, label, count)) = ghost {
-                        let holding = held.is_some() && !released;
-                        let max_y = (groups.len() as f32 - 1.0) * HEADER_H;
-                        let target = match (held, pointer) {
-                            (Some((_, _, dy)), Some(pos)) if holding => (pos.y - dy - groups_top).clamp(0.0, max_y),
-                            _ => slot.top() - groups_top,
-                        };
-                        let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", tab, si)), target, if holding { 0.0 } else { ANIM });
-                        let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", tab, si)), holding, 0.12);
-                        let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
-                            .shrink2(vec2(CARD_MX - 4.0 * lift, 1.0));
-                        let p = ui.painter();
-                        let shadow = egui::Shadow {
-                            offset: [0, (2.0 + 4.0 * lift) as i8],
-                            blur: (6.0 + 14.0 * lift) as u8,
-                            spread: 0,
-                            color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
-                        };
-                        p.add(shadow.as_shape(card, CARD_R));
-                        p.rect_filled(card, CARD_R, SURFACE);
-                        p.rect_stroke(card, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
-                        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
-                        paint_group_header(p, card, label, count, style);
+                    if let Some((k, dy)) = ev.drag_start {
+                        drag_start = Some((si, k, dy));
+                    }
+                    if let Some((order, k)) = ev.dropped {
+                        dropped = Some((si, order, k));
+                    }
+                    // Selecting: the header (un)checks the group's selectable PRs.
+                    if let Some(g) = ev.header_clicked.and_then(|k| groups.iter().find(|g| g.key == k)) {
+                        let pickable: Vec<String> = g
+                            .items
+                            .iter()
+                            .filter(|p| !self.reviews.get(&p.url).is_some_and(|r| r.running()))
+                            .map(|p| p.url.clone())
+                            .collect();
+                        // All checked -> uncheck the group; otherwise check all of it.
+                        let on = !pickable.iter().all(|u| self.selected.contains(u));
+                        check_group = Some((pickable, on));
                     }
                 }
             });
@@ -930,10 +1244,486 @@ impl GhApp {
         }
     }
 
+    /// ClickUp side: open tasks assigned to the user, grouped by stage (C3–C12).
+    fn tasks_ui(&mut self, ui: &mut Ui) {
+        if !self.has_token {
+            let open = centered(ui, |ui| {
+                ui.label(RichText::new("ClickUp não configurado").size(14.0).color(TEXT));
+                ui.label(RichText::new("Configure o token do ClickUp nas Configurações.").size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.button("Abrir configurações").clicked()
+            });
+            if open {
+                self.open_settings_at(Page::ClickUp);
+            }
+            return;
+        }
+        let Some(tasks) = &self.tasks else {
+            let retry = match &self.tasks_error {
+                Some(err) if err == clickup::MSG_PICK_TEAM => {
+                    let open = centered(ui, |ui| {
+                        ui.label(RichText::new(err).size(13.0).color(TEXT));
+                        ui.add_space(8.0);
+                        ui.button("Abrir configurações").clicked()
+                    });
+                    if open {
+                        self.open_settings_at(Page::ClickUp);
+                    }
+                    false
+                }
+                Some(err) => error_state(ui, err),
+                None => {
+                    centered(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        spinner(ui, rect, MUTED);
+                        ui.label(RichText::new("Carregando…").size(12.0).color(MUTED));
+                    });
+                    false
+                }
+            };
+            if retry {
+                self.tasks_error = None;
+                self.refresh_tasks();
+            }
+            return;
+        };
+
+        let mut retry = false;
+        if let Some(err) = &self.tasks_error {
+            // Stale data + discreet banner.
+            Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(DANGER)).truncate()).on_hover_text(err);
+                retry = link_button(ui, "Tentar novamente").clicked();
+            });
+        }
+
+        const SI: u8 = 0;
+        let mut clicked: Option<String> = None;
+        let mut ev = GroupEvents::default();
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer = ui.ctx().pointer_interact_pos();
+        let t_now = ui.input(|i| i.time);
+        if tasks.items.is_empty() {
+            centered(ui, |ui| {
+                ui.label(RichText::new("Nada por aqui").size(14.0).color(TEXT));
+                ui.label(RichText::new("Nenhuma tarefa pendente.").size(12.0).color(MUTED));
+            });
+        } else {
+            let now = unix_now();
+            ScrollArea::vertical().id_salt(Tab::Tasks).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let mut groups: Vec<Group<Task>> =
+                    group_by_stage(&tasks.items, &tasks.stages, &self.config.clickup.stage_order)
+                        .into_iter()
+                        .map(|(key, items)| {
+                            let label = if key.is_empty() { "Sem etapa".to_owned() } else { key.clone() };
+                            Group { key, label, items, check: None }
+                        })
+                        .collect();
+                let cx = GroupCtx {
+                    id: (Tab::Tasks, SI),
+                    held: self.drag.as_ref().filter(|d| d.0 == TASKS_SI).map(|d| (d.1.as_str(), d.2)),
+                    settling: self.settle.as_ref().filter(|s| s.0 == TASKS_SI && t_now < s.2).map(|s| s.1.as_str()),
+                    sel_mode: false,
+                    released,
+                    pointer,
+                };
+                // Stage groups start open; the set holds the collapsed ones.
+                let is_open = |k: &str| !self.expanded.contains(&(Tab::Tasks, SI, k.to_owned()));
+                ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, t| {
+                    if task_row(ui, t, now, &self.links) {
+                        clicked = Some(t.url.clone());
+                    }
+                });
+            });
+        }
+        if let Some((k, dy)) = ev.drag_start {
+            self.drag = Some((TASKS_SI, k, dy));
+        } else if released {
+            self.drag = None;
+        }
+        if let Some(s) = &self.settle {
+            if t_now >= s.2 {
+                self.settle = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(s.2 - t_now));
+            }
+        }
+        if let Some((visible, key)) = ev.dropped {
+            self.settle = Some((TASKS_SI, key, t_now + ANIM as f64 + 0.05));
+            let order = crate::config::merge_order(&self.config.clickup.stage_order, &visible);
+            if order != self.config.clickup.stage_order {
+                self.config.clickup.stage_order = order;
+                if let Err(e) = self.config.save() {
+                    self.notice = Some((e, t_now + 5.0));
+                }
+            }
+        }
+        if let Some(k) = ev.toggled {
+            let key = (Tab::Tasks, SI, k);
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
+        }
+        if retry {
+            self.tasks_error = None;
+            self.refresh_tasks();
+        }
+        if let Some(url) = clicked
+            && let Err(e) = platform::open_url(&url)
+        {
+            self.notice = Some((e, t_now + 5.0));
+        }
+    }
+
+    /// Home (docs/SPEC-home.md): one dashboard card per system (H4–H10).
+    fn home_ui(&mut self, ui: &mut Ui) {
+        let now = unix_now();
+        let mut go: Option<(Source, Option<Tab>)> = None;
+        let mut settings: Option<Page> = None;
+        let mut open: Option<String> = None;
+        let mut rem_act: Option<RemAction> = None;
+        let (mut retry_gh, mut retry_cu, mut create) = (false, false, false);
+        let pending: Vec<Reminder> = self.reminders.sorted().into_iter().filter(|r| r.pending > 0).cloned().collect();
+        // Entrance animation: each card starts from zero, a little after the one above it.
+        let t = ui.input(|i| i.time);
+        let t0 = self.anim.map(|a| a.unwrap_or(t));
+        self.anim = t0.map(Some);
+        let mut busy = false;
+        let mut ease = |card: usize, delay: f64, secs: f64| -> f32 {
+            let x = (((t - t0[card] - delay) / secs) as f32).clamp(0.0, 1.0);
+            busy |= x < 1.0;
+            egui::emath::easing::cubic_out(x)
+        };
+        // Order on screen sets the stagger (Lembretes first only when pending).
+        let (d_rem, d_gh, d_cu) = if pending.is_empty() { (0.24, 0.0, 0.12) } else { (0.0, 0.12, 0.24) };
+        let next = if self.rem_on {
+            self.reminders.next_deadline().map_or("ligado".to_owned(), |t| format!("próximo às {}", hhmm(t)))
+        } else {
+            "desligado".to_owned()
+        };
+
+        ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(6.0);
+            // Lembretes on top only when something is pending (H7).
+            if !pending.is_empty() {
+                let fade = ease(0, d_rem, 0.35);
+                let rows: Vec<f32> = (0..pending.len()).map(|i| ease(0, d_rem + 0.15 + 0.06 * i as f64, 0.3)).collect();
+                let (hit, ()) = dash_card(ui, "Lembretes", &next, fade, |ui| {
+                    for (r, f) in pending.iter().zip(rows) {
+                        if let Some(a) = faded(ui, f, |ui| pending_row(ui, r)) {
+                            rem_act = Some(a);
+                        }
+                    }
+                });
+                if hit {
+                    go = Some((Source::Reminders, None));
+                }
+            }
+
+            // GitHub (H5, H8, H9).
+            let meta = self.snapshot.as_ref().map_or(String::new(), |s| updated_label(now, s.fetched_at));
+            let fade = ease(1, d_gh, 0.35);
+            let count = ease(1, d_gh + 0.1, 0.7);
+            let rows: Vec<f32> = (0..4).map(|i| ease(1, d_gh + 0.3 + 0.07 * i as f64, 0.3)).collect();
+            let (hit, ()) = dash_card(ui, "GitHub", &meta, fade, |ui| {
+                if self.config.repos.is_empty() {
+                    if setup_line(ui, "Nenhum repositório selecionado", "Configurar") {
+                        settings = Some(Page::Repos);
+                    }
+                    return;
+                }
+                let Some(snap) = &self.snapshot else {
+                    match &self.error {
+                        Some(e) => retry_gh = error_line(ui, e),
+                        None => loading_line(ui),
+                    }
+                    return;
+                };
+                let c = home::gh_counts(snap);
+                let tiles = [
+                    (c.review, "revisar", ACCENT, Tab::Review),
+                    (c.changes, "mudanças", ATTENTION, Tab::Mine),
+                    (c.conflicts, "conflitos", DANGER, Tab::Mine),
+                    (c.threads, "threads", ATTENTION, Tab::Threads),
+                ];
+                if let Some(tab) = tile_row(ui, &tiles, count) {
+                    go = Some((Source::GitHub, Some(tab)));
+                }
+                let urgent = home::urgent_prs(snap, 3);
+                if urgent.is_empty() {
+                    ui.label(RichText::new("Nada esperando por você.").size(12.0).color(MUTED));
+                }
+                for (pr, f) in urgent.into_iter().zip(rows) {
+                    let review = snap.review_requested.iter().any(|p| p.url == pr.url);
+                    let kind = if review { "revisar" } else if pr.conflict { "conflito" } else { "mudanças" };
+                    let at = if review { pr.created_at } else { pr.updated_at };
+                    let by = if pr.author.eq_ignore_ascii_case(&snap.viewer) { String::new() } else { format!(" · @{}", pr.author) };
+                    let meta = format!("{kind} · {} #{}{by} · {}", pr.repo, pr.number, relative_time(now, at));
+                    if faded(ui, f, |ui| mini_row(ui, &meta, &pr.title, TEXT)) {
+                        open = Some(pr.url.clone());
+                    }
+                }
+                if let Some(e) = &self.error {
+                    retry_gh = error_line(ui, e);
+                }
+            });
+            if hit {
+                go = Some((Source::GitHub, None));
+            }
+
+            // ClickUp (H6, H8, H9).
+            let meta = self.tasks.as_ref().filter(|_| self.has_token).map_or(String::new(), |t| updated_label(now, t.fetched_at));
+            let fade = ease(2, d_cu, 0.35);
+            let count = ease(2, d_cu + 0.1, 0.7);
+            let grow = ease(2, d_cu + 0.2, 0.8);
+            let rows: Vec<f32> = (0..4).map(|i| ease(2, d_cu + 0.35 + 0.07 * i as f64, 0.3)).collect();
+            let (hit, ()) = dash_card(ui, "ClickUp", &meta, fade, |ui| {
+                if !self.has_token {
+                    if setup_line(ui, "ClickUp não configurado", "Configurar") {
+                        settings = Some(Page::ClickUp);
+                    }
+                    return;
+                }
+                let Some(tasks) = &self.tasks else {
+                    match &self.tasks_error {
+                        Some(e) if e == clickup::MSG_PICK_TEAM => {
+                            if setup_line(ui, e, "Configurar") {
+                                settings = Some(Page::ClickUp);
+                            }
+                        }
+                        Some(e) => retry_cu = error_line(ui, e),
+                        None => loading_line(ui),
+                    }
+                    return;
+                };
+                let end = home::day_end(now, &hhmm(now));
+                let c = home::due_counts(&tasks.items, now, end);
+                let tiles = [
+                    (c.overdue, "atrasadas", DANGER, ()),
+                    (c.today, "vence hoje", ATTENTION, ()),
+                    (c.week, "na semana", ACCENT, ()),
+                    (self.links.alert_count(), "mover", ATTENTION, ()),
+                ];
+                if tile_row(ui, &tiles, count).is_some() {
+                    go = Some((Source::ClickUp, None));
+                }
+                stage_bar(ui, &home::stage_bar(&tasks.items, &tasks.stages), grow);
+                let urgent = home::urgent_tasks(&tasks.items, 3);
+                if urgent.is_empty() {
+                    let txt = if tasks.items.is_empty() { "Nenhuma tarefa pendente." } else { "Nenhuma tarefa com prazo." };
+                    ui.label(RichText::new(txt).size(12.0).color(MUTED));
+                }
+                for (t, f) in urgent.into_iter().zip(rows) {
+                    let due = t.due_at.unwrap_or(now);
+                    let day = platform::local_datetime(due).split(' ').next().unwrap_or_default().to_owned();
+                    let (label, col) = if due < now { ("atrasada", DANGER) } else { ("prazo", TEXT) };
+                    if faded(ui, f, |ui| mini_row(ui, &format!("{} · {label} {day}", t.key), &t.name, col)) {
+                        open = Some(t.url.clone());
+                    }
+                }
+                if let Some(e) = &self.tasks_error {
+                    retry_cu = error_line(ui, e);
+                }
+            });
+            if hit {
+                go = Some((Source::ClickUp, None));
+            }
+
+            // Lembretes with nothing pending: one line at the end (H7, H8).
+            if pending.is_empty() {
+                let fade = ease(0, d_rem, 0.35);
+                let (hit, ()) = dash_card(ui, "Lembretes", "", fade, |ui| {
+                    if self.reminders.items.is_empty() {
+                        create = setup_line(ui, "Nenhum lembrete", "Criar");
+                    } else {
+                        ui.label(RichText::new(format!("Tudo em dia · {next}")).size(12.5).color(MUTED));
+                    }
+                });
+                if hit {
+                    go = Some((Source::Reminders, None));
+                }
+            }
+            ui.add_space(4.0);
+        });
+
+        if busy {
+            ui.ctx().request_repaint();
+        }
+        if let Some(a) = rem_act {
+            self.apply_rem(a);
+        }
+        if let Some(url) = open
+            && let Err(e) = platform::open_url(&url)
+        {
+            self.notice = Some((e, self.time + 5.0));
+        }
+        if retry_gh {
+            self.error = None;
+            self.refresh();
+        }
+        if retry_cu {
+            self.tasks_error = None;
+            self.refresh_tasks();
+        }
+        if let Some(page) = settings {
+            self.open_settings_at(page);
+        }
+        if create {
+            go = Some((Source::Reminders, None));
+            self.rem_form = Some(RemForm { editing: None, action: String::new(), minutes: 60, custom: false, focus: true });
+        }
+        if let Some((src, tab)) = go {
+            if let Some(t) = tab {
+                self.tab = t;
+            }
+            self.set_view(Some(src));
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
+    }
+
+    /// Lembretes side (R2, R9, R14–R17): switch and actions bar, inline form, cards.
+    fn reminders_ui(&mut self, ui: &mut Ui) {
+        let now = unix_now();
+        let pending = self.reminders.pending_count();
+        Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut on = self.rem_on;
+                if toggle(ui, &mut on).on_hover_text("Desligado, nenhum lembrete dispara").changed() {
+                    self.rem_on = on;
+                    if on {
+                        self.reminders.arm_all(now);
+                    } else {
+                        self.reminders.disarm_all();
+                    }
+                }
+                ui.label(RichText::new("Lembrar").size(13.0).color(if on { TEXT } else { MUTED }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.rem_form.is_none() && link_button(ui, "+ Novo lembrete").clicked() {
+                        self.rem_form = Some(RemForm { editing: None, action: String::new(), minutes: 60, custom: false, focus: true });
+                    }
+                    if pending > 0 {
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Descartar tudo").clicked() {
+                            self.rem_confirm = true;
+                        }
+                    }
+                });
+            });
+            if self.rem_confirm && pending > 0 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let txt = if pending == 1 { "Descartar 1 pendente?".to_owned() } else { format!("Descartar {pending} pendentes?") };
+                    ui.label(RichText::new(txt).size(12.5).color(ATTENTION));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link_button(ui, "Cancelar").clicked() {
+                            self.rem_confirm = false;
+                        }
+                        ui.label(RichText::new("·").color(MUTED));
+                        if link_button(ui, "Descartar").clicked() {
+                            self.rem_confirm = false;
+                            for id in self.reminders.discard_all() {
+                                toast::remove(id);
+                            }
+                            self.save_reminders();
+                        }
+                    });
+                });
+            } else {
+                self.rem_confirm = false;
+            }
+        });
+        hline_full(ui, BORDER_MUTED);
+
+        if let Some(mut f) = self.rem_form.take() {
+            let mut keep = true;
+            Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(PAD_X as i8, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let title = if f.editing.is_some() { "Editar lembrete" } else { "Novo lembrete" };
+                ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut f.action)
+                        .hint_text("Ex.: Beber água")
+                        .char_limit(reminders::MAX_ACTION_CHARS)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut f.focus) {
+                    edit.request_focus();
+                }
+                ui.label(RichText::new("Lembrar a cada").size(12.0).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for m in reminders::PRESETS_MIN {
+                        if ui.selectable_label(!f.custom && f.minutes == m, reminders::interval_label(m)).clicked() {
+                            f.minutes = m;
+                            f.custom = false;
+                        }
+                    }
+                    if ui.selectable_label(f.custom, "Personalizado").clicked() {
+                        f.custom = true;
+                    }
+                });
+                if f.custom {
+                    ui.add(egui::DragValue::new(&mut f.minutes).range(1..=reminders::MAX_INTERVAL_MIN).speed(0.5).suffix(" min"));
+                }
+                let action = reminders::clean_action(&f.action);
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save = egui::Button::new(RichText::new("Salvar").color(Color32::WHITE)).fill(BTN_PRIMARY).min_size(vec2(76.0, 26.0));
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.add_enabled(!action.is_empty(), save).clicked() || enter) && !action.is_empty() {
+                        let minutes = f.minutes.clamp(1, reminders::MAX_INTERVAL_MIN);
+                        match f.editing {
+                            Some(id) => self.reminders.edit(id, &action, minutes, self.rem_on, now),
+                            None => {
+                                self.reminders.add(&action, minutes, self.rem_on, now);
+                            }
+                        }
+                        self.save_reminders();
+                        keep = false;
+                    }
+                    if ui.add(egui::Button::new("Cancelar").min_size(vec2(76.0, 26.0))).clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            hline_full(ui, BORDER_MUTED);
+            if keep {
+                self.rem_form = Some(f);
+            }
+        }
+
+        if self.reminders.items.is_empty() {
+            if self.rem_form.is_none() {
+                centered(ui, |ui| {
+                    ui.label(RichText::new("Nenhum lembrete").size(14.0).color(TEXT));
+                    ui.label(RichText::new("Crie o primeiro com + Novo lembrete.").size(12.0).color(MUTED));
+                });
+            }
+            return;
+        }
+        let mut act: Option<RemAction> = None;
+        let rem_on = self.rem_on;
+        ScrollArea::vertical().id_salt("reminders").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(4.0);
+            for r in self.reminders.sorted() {
+                if let Some(a) = reminder_card(ui, r, now, rem_on) {
+                    act = Some(a);
+                }
+            }
+        });
+        if let Some(a) = act {
+            self.apply_rem(a);
+        }
+        // Keep "próximo às" and the cards fresh while visible.
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
+    }
+
     /// Dropdown with the configured AIs, under the clicked "Revisar" button.
     fn picker_ui(&mut self, ui: &mut Ui) {
         let Some((url, at)) = self.picker.clone() else { return };
-        if self.tab != Tab::Review {
+        if !matches!(self.tab, Tab::Mine | Tab::Review) || self.view != Some(Source::GitHub) {
             self.picker = None;
             return;
         }
@@ -1011,15 +1801,15 @@ impl GhApp {
             // Page switch: repositories | AI review.
             Frame::new().inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 8, bottom: 0 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (ai, text) in [(false, "Repositórios"), (true, "Revisão com IA")] {
-                        let on = s.ai_page == ai;
+                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp")] {
+                        let on = s.page == page;
                         let color = if on { TEXT } else { MUTED };
                         let r = ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(color)).sense(Sense::click()));
                         if on {
                             ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 3.0, Stroke::new(2.0, TAB_ACTIVE));
                         }
                         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            s.ai_page = ai;
+                            s.page = page;
                         }
                         ui.add_space(8.0);
                     }
@@ -1027,9 +1817,13 @@ impl GhApp {
             });
             ui.add_space(4.0);
             hline_full(ui, BORDER_MUTED);
-            if s.ai_page {
-                ai_settings_ui(ui, &mut s.draft.review);
-                return;
+            match s.page {
+                Page::Ai => return ai_settings_ui(ui, &mut s.draft.review),
+                Page::ClickUp => {
+                    let stages = self.tasks.as_ref().map_or(&[][..], |t| &t.stages[..]);
+                    return clickup_settings_ui(ui, s, self.has_token, self.teams.as_ref(), stages);
+                }
+                Page::Repos => {}
             }
             Frame::new()
                 .inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 10, bottom: 6 })
@@ -1125,6 +1919,7 @@ impl eframe::App for GhApp {
         self.time = ctx.input(|i| i.time);
         self.drain_reviews(self.time);
         self.pump(ctx);
+        self.run_reminders(ctx);
 
         let (focused, minimized) = ctx.input(|i| {
             let v = i.viewport();
@@ -1150,7 +1945,10 @@ impl eframe::App for GhApp {
         }
         // Restored by clicking the taskbar button.
         if self.prev_minimized == Some(true) && minimized == Some(false) {
-            self.reposition(ctx, platform::cursor_pos());
+            // From a toast the cursor is on the toast, not on our taskbar button.
+            let at = if std::mem::take(&mut self.toast_open) { None } else { platform::cursor_pos() };
+            self.reposition(ctx, at);
+            self.anim = [None; 3];
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -1160,6 +1958,8 @@ impl eframe::App for GhApp {
         // Just hidden: give memory back to the OS.
         if self.prev_minimized == Some(false) && minimized == Some(true) {
             platform::trim_memory();
+            // Coming to the foreground cleared the taskbar mark: set it again if still pending.
+            self.badge = None;
         }
         if let Some(h) = self.hwnd
             && minimized != Some(true)
@@ -1177,6 +1977,8 @@ impl eframe::App for GhApp {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.selecting {
                 self.selecting = false;
+            } else if self.view.is_some() && self.settings.is_none() {
+                self.set_view(None);
             } else {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
@@ -1204,12 +2006,35 @@ impl eframe::App for GhApp {
                         a.command = a.command.trim().to_owned();
                     }
                     r.agents.retain(|a| !a.name.is_empty() && !a.command.is_empty());
-                    match s.draft.save() {
-                        Ok(()) => {
+                    let c = &mut s.draft.clickup;
+                    c.stage_field = c.stage_field.trim().to_owned();
+                    c.done_stage = c.done_stage.trim().to_owned();
+                    // Saved as the list from now on (the legacy field is never written).
+                    c.merge_stages = c.merged_stages();
+                    c.merge_stage.clear();
+                    let token = s.token.trim().to_owned();
+                    let stored = if s.remove_token {
+                        platform::delete_secret(clickup::CRED_TARGET);
+                        Ok(false)
+                    } else if !token.is_empty() {
+                        platform::write_secret(clickup::CRED_TARGET, &token).map(|()| true)
+                    } else {
+                        Ok(self.has_token)
+                    };
+                    match stored.and_then(|has| s.draft.save().map(|()| has)) {
+                        Ok(has_token) => {
+                            if has_token != self.has_token || !token.is_empty() || s.draft.clickup != self.config.clickup {
+                                self.tasks = None;
+                                self.tasks_error = None;
+                            }
+                            self.has_token = has_token;
                             self.config = s.draft.clone();
+                            self.others.clear();
+                            self.relink();
                             self.error = None;
                             self.loading = true;
-                            self.send(Command::SetConfig(s.draft));
+                            self.tasks_loading = has_token;
+                            self.send(Command::SetConfig(Box::new(s.draft)));
                         }
                         Err(e) => {
                             s.save_error = Some(e);
@@ -1222,7 +2047,12 @@ impl eframe::App for GhApp {
             // Bottom margin keeps the list clear of the panel's rounded corners.
             egui::CentralPanel::no_frame()
                 .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
-                .show(ui, |ui| self.list_ui(ui));
+                .show(ui, |ui| match self.view {
+                    None => self.home_ui(ui),
+                    Some(Source::GitHub) => self.list_ui(ui),
+                    Some(Source::ClickUp) => self.tasks_ui(ui),
+                    Some(Source::Reminders) => self.reminders_ui(ui),
+                });
         }
 
         // Transient notice (e.g. browser failed to open).
@@ -1526,6 +2356,475 @@ fn ai_settings_ui(ui: &mut Ui, r: &mut review::ReviewConfig) {
     });
 }
 
+fn source_name(s: Source) -> &'static str {
+    match s {
+        Source::GitHub => "GitHub",
+        Source::ClickUp => "ClickUp",
+        Source::Reminders => "Lembretes",
+    }
+}
+
+/// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.
+fn clickup_settings_ui(
+    ui: &mut Ui,
+    s: &mut Settings,
+    has_token: bool,
+    teams: Option<&Result<Vec<clickup::Team>, String>>,
+    stages: &[String],
+) {
+    let field = |ui: &mut Ui, title: &str, hint: &str| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).size(11.5).color(MUTED));
+        }
+    };
+    let c = &mut s.draft.clickup;
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 4)).show(ui, |ui| {
+            field(ui, "Token", "Token pessoal, em ClickUp › Settings › Apps › API Token. Fica no Gerenciador de Credenciais do Windows.");
+            if has_token && s.remove_token {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Será removido ao salvar").size(12.5).color(ATTENTION));
+                    if link_button(ui, "Desfazer").clicked() {
+                        s.remove_token = false;
+                    }
+                });
+            } else {
+                if has_token {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("configurado ✓").size(12.5).color(OPEN));
+                        if link_button(ui, "Remover").clicked() {
+                            s.remove_token = true;
+                            s.token.clear();
+                        }
+                    });
+                }
+                let hint = if has_token { "colar um novo token para substituir" } else { "pk_…" };
+                ui.add(egui::TextEdit::singleline(&mut s.token).password(true).hint_text(hint).desired_width(f32::INFINITY));
+            }
+
+            field(ui, "Workspace", "");
+            match (has_token, teams) {
+                (false, _) => {
+                    ui.label(RichText::new("Salve o token para listar os workspaces.").size(12.0).color(MUTED));
+                }
+                (true, None) => {
+                    ui.label(RichText::new("Carregando workspaces…").size(12.0).color(MUTED));
+                }
+                (true, Some(Err(e))) => {
+                    ui.label(RichText::new(e).size(12.0).color(DANGER));
+                }
+                (true, Some(Ok(list))) => {
+                    let current = list.iter().find(|t| t.id == c.team_id).map_or("Automático (único workspace)", |t| t.name.as_str());
+                    egui::ComboBox::from_id_salt("clickup_team").selected_text(current).width(ui.available_width() - 8.0).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut c.team_id, String::new(), "Automático (único workspace)");
+                            for t in list {
+                                ui.selectable_value(&mut c.team_id, t.id.clone(), &t.name);
+                            }
+                        },
+                    );
+                }
+            }
+
+            field(ui, "Campo de etapa", "Nome do campo personalizado (lista suspensa) com a etapa do card. Vazio = sem etapas.");
+            ui.add(egui::TextEdit::singleline(&mut c.stage_field).desired_width(f32::INFINITY));
+            field(ui, "Etapa concluída", "Cards nesta etapa não aparecem. Cards fechados nunca aparecem.");
+            ui.add(egui::TextEdit::singleline(&mut c.done_stage).desired_width(f32::INFINITY));
+            field(
+                ui,
+                "Etapas de merge",
+                "Opcional. Marque as etapas em que o PR do card já deve estar mergeado (o id do card no título ou branch liga os dois).",
+            );
+            if c.merge_stages.is_empty() && !c.merge_stage.trim().is_empty() {
+                c.merge_stages = c.merged_stages();
+                c.merge_stage.clear();
+            }
+            if stages.is_empty() {
+                let txt = "As etapas aparecem aqui depois que os cards do ClickUp carregarem.";
+                ui.label(RichText::new(txt).size(12.0).color(MUTED));
+            }
+            // Board stages, then saved ones the board no longer has (so they can be unticked).
+            let missing: Vec<String> =
+                c.merge_stages.iter().filter(|m| !stages.iter().any(|x| clickup::norm(x) == clickup::norm(m))).cloned().collect();
+            let rows = stages.iter().map(|x| (x.clone(), x.clone())).chain(missing.into_iter().map(|m| (m.clone(), format!("{m} (não existe no quadro)"))));
+            for (stage, label) in rows {
+                let pos = c.merge_stages.iter().position(|m| clickup::norm(m) == clickup::norm(&stage));
+                let mut on = pos.is_some();
+                if ui.checkbox(&mut on, label).changed() {
+                    match pos {
+                        Some(i) => {
+                            c.merge_stages.remove(i);
+                        }
+                        None => c.merge_stages.push(stage),
+                    }
+                }
+            }
+            ui.add_space(8.0);
+        });
+    });
+}
+
+/// One task card: dot + id (and `↳ parent`) + age, title (max 2 rows), due date pill (C7).
+/// Returns true when clicked.
+fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
+    let p = ui.painter().clone();
+    let width = ui.available_width();
+    let (mx, my, pad, pad_y, dot_col) = (CARD_MX, 3.0, 12.0, 10.0, 16.0);
+    let inner_w = width - 2.0 * mx - 2.0 * pad;
+    let small = FontId::proportional(12.0);
+
+    let time_g = p.layout_no_wrap(relative_time(now, t.updated_at), small.clone(), MUTED);
+    let meta_w = (inner_w - dot_col - time_g.size().x - 8.0).max(20.0);
+    let meta = match (&t.parent, &t.parent_name) {
+        (Some(_), Some(name)) => format!("{} · ↳ {name}", t.key),
+        (Some(_), None) => format!("{} · ↳ subtarefa", t.key),
+        _ => t.key.clone(),
+    };
+    let meta_g = p.layout_job(elided_job(meta, small, MUTED, meta_w, 1));
+    let title_g = p.layout_job(elided_job(t.name.clone(), FontId::proportional(14.0), TEXT, inner_w - dot_col, 2));
+    let due = t.due_at.map(|at| {
+        let day = platform::local_datetime(at).split(' ').next().unwrap_or_default().to_owned();
+        if at < now { (format!("atrasada · {day}"), DANGER) } else { (format!("prazo · {day}"), MUTED) }
+    });
+    // Alert first, then the linked PRs, then the due date (L3, L6).
+    let alert = links.alert_of(&t.id);
+    // "mover card" already says every PR is merged: their pills would repeat it.
+    let shown = if alert == Some(Alert::MoveCard) { &[][..] } else { links.prs_of(&t.id) };
+    let alert = alert.map(|a| (a.label().to_owned(), ATTENTION));
+    let prs = capped(shown, |l| {
+        let c = match l.state {
+            LinkState::Approved => OPEN,
+            LinkState::Merged => ACCENT,
+            _ => MUTED,
+        };
+        (format!("PR #{} · {}", l.number, l.state.label()), c)
+    });
+    let pills = alert.into_iter().chain(prs).chain(due).map(|(t, c)| (t, c, None)).collect();
+    let pills = layout_pills(&p, pills, inner_w - dot_col);
+
+    let meta_h = meta_g.size().y.max(time_g.size().y);
+    let pill_h = if pills.is_empty() { 0.0 } else { pills.height() + 7.0 };
+    let card_h = pad_y + meta_h + 3.0 + title_g.size().y + pill_h + pad_y;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, card_h + 2.0 * my), Sense::hover());
+    let card = rect.shrink2(vec2(mx, my));
+    let resp = ui.interact(card, ui.scope_id().with(("task", t.id.as_str())), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let left = card.left() + pad;
+    p.rect_filled(card, CARD_R, if resp.hovered() { CARD_HOVER } else { CARD });
+    p.rect_stroke(card, CARD_R, Stroke::new(1.0, CARD_STROKE), StrokeKind::Inside);
+
+    let mut y = card.top() + pad_y;
+    p.circle_filled(pos2(left + 4.0, y + meta_h / 2.0), 4.0, ACCENT);
+    p.galley(pos2(left + dot_col, y), meta_g, MUTED);
+    p.galley(pos2(card.right() - pad - time_g.size().x, y), time_g, MUTED);
+    y += meta_h + 3.0;
+    let title_h = title_g.size().y;
+    p.galley(pos2(left + dot_col, y), title_g, TEXT);
+    y += title_h;
+    if !pills.is_empty() {
+        pills.paint(&p, pos2(left + dot_col, y + 7.0), None);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked()
+}
+
+/// Tasks grouped by stage: dragged order first, then the field's option order, then by name;
+/// tasks without a stage (key "") always last (C5).
+fn group_by_stage<'a>(items: &'a [Task], stages: &[String], order: &[String]) -> Vec<(String, Vec<&'a Task>)> {
+    let mut groups: Vec<(String, Vec<&Task>)> = Vec::new();
+    for t in items {
+        let k = t.stage.clone().unwrap_or_default();
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, v)) => v.push(t),
+            None => groups.push((k, vec![t])),
+        }
+    }
+    groups.sort_by_key(|(k, _)| {
+        let lc = k.to_lowercase();
+        let dragged = order.iter().position(|x| *x == lc).unwrap_or(usize::MAX);
+        let board = stages.iter().position(|s| s == k).unwrap_or(usize::MAX);
+        (k.is_empty(), dragged, board, lc)
+    });
+    groups
+}
+
+/// Home card (H4): clickable title row (title, meta, ›) above `add`; returns (title clicked, R).
+/// `fade` (0→1) fades the card in while it slides up into place.
+fn dash_card<R>(ui: &mut Ui, title: &str, meta: &str, fade: f32, add: impl FnOnce(&mut Ui) -> R) -> (bool, R) {
+    let mut hit = false;
+    // Visual only: the layout stays put, so the cards below do not jump.
+    let slide = egui::emath::TSTransform::from_translation(vec2(0.0, 12.0 * (1.0 - fade)));
+    let inner = ui.with_visual_transform(slide, |ui| {
+        ui.multiply_opacity(fade);
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_STROKE))
+            .corner_radius(CARD_R)
+            .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 })
+            .outer_margin(Margin::symmetric(CARD_MX as i8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let row = ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("›").size(16.0).color(MUTED));
+                        if !meta.is_empty() {
+                            ui.label(RichText::new(meta).size(11.5).color(MUTED));
+                        }
+                    });
+                });
+                let resp = ui
+                    .interact(row.response.rect, ui.scope_id().with(("card", title)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("Abrir {title}"));
+                hit = resp.clicked();
+                add(ui)
+            })
+            .inner
+    });
+    (hit, inner.inner)
+}
+
+/// Row of equal number tiles; returns the key of the one clicked.
+/// `progress` (0→1) counts the numbers up from zero.
+fn tile_row<K: Copy>(ui: &mut Ui, tiles: &[(usize, &str, Color32, K)], progress: f32) -> Option<K> {
+    let gap = 6.0;
+    let n = tiles.len() as f32;
+    let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor();
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for &(n, label, hot, key) in tiles {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 54.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let p = ui.painter();
+            p.rect_filled(rect, 6, if resp.hovered() { white(18) } else { white(8) });
+            let color = if n > 0 { hot } else { MUTED };
+            let shown = (n as f32 * progress).round() as usize;
+            p.text(rect.left_top() + vec2(8.0, 5.0), egui::Align2::LEFT_TOP, shown.to_string(), semibold(22.0), color);
+            let g = p.layout_job(elided_job(label.to_owned(), FontId::proportional(11.0), MUTED, w - 10.0, 1));
+            p.galley(pos2(rect.left() + 8.0, rect.bottom() - 6.0 - g.size().y), g, MUTED);
+            if resp.clicked() {
+                picked = Some(key);
+            }
+        }
+    });
+    picked
+}
+
+/// Compact item: muted meta line + one-line title; returns true when clicked.
+fn mini_row(ui: &mut Ui, meta: &str, title: &str, color: Color32) -> bool {
+    let w = ui.available_width();
+    let p = ui.painter().clone();
+    let meta_g = p.layout_job(elided_job(meta.to_owned(), FontId::proportional(11.5), MUTED, w - 12.0, 1));
+    let title_g = p.layout_job(elided_job(title.to_owned(), FontId::proportional(13.0), color, w - 12.0, 1));
+    let h = meta_g.size().y + title_g.size().y + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(title);
+    if resp.hovered() {
+        p.rect_filled(rect, 6, white(10));
+    }
+    let y = rect.top() + 4.0;
+    let mh = meta_g.size().y;
+    p.galley(pos2(rect.left() + 6.0, y), meta_g, MUTED);
+    p.galley(pos2(rect.left() + 6.0, y + mh + 1.0), title_g, color);
+    resp.clicked()
+}
+
+/// Thin bar of tasks per stage (H6); the stage names show on hover.
+/// `grow` (0→1) fills it from the left.
+fn stage_bar(ui: &mut Ui, bar: &[(String, usize)], grow: f32) {
+    let total: usize = bar.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return;
+    }
+    const PALETTE: [Color32; 5] = [ACCENT, TEAL, OPEN, ATTENTION, Color32::from_rgb(0xa3, 0x71, 0xf7)];
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3, white(10));
+    let mut x = rect.left();
+    let mut tip = Vec::new();
+    for (i, (stage, n)) in bar.iter().enumerate() {
+        let w = rect.width() * grow * *n as f32 / total as f32;
+        let col = if stage.is_empty() { MUTED } else { PALETTE[i % PALETTE.len()] };
+        let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height())).shrink2(vec2(0.5, 0.0));
+        if seg.width() > 0.5 {
+            p.rect_filled(seg, 3, col);
+        }
+        x += w;
+        tip.push(format!("{}: {n}", if stage.is_empty() { "Sem etapa" } else { stage }));
+    }
+    resp.on_hover_text(tip.join("\n"));
+}
+
+/// Pending reminder on the Home (H7): `Nx`, action, ✓ Feito, Adiar ▾.
+fn pending_row(ui: &mut Ui, r: &Reminder) -> Option<RemAction> {
+    let mut act = None;
+    ui.horizontal(|ui| {
+        let g = ui.painter().layout_no_wrap(format!("{}x", r.pending), FontId::proportional(11.5), ATTENTION);
+        let (rect, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 4.0), Sense::hover());
+        ui.painter().rect_filled(rect, 10, ATTENTION.gamma_multiply(0.14));
+        ui.painter().galley(rect.min + vec2(7.0, 2.0), g, ATTENTION);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let done = egui::Button::new(RichText::new("✓ Feito").size(12.5).color(Color32::WHITE)).fill(BTN_PRIMARY);
+            if ui.add(done).clicked() {
+                act = Some(RemAction::Check(r.id));
+            }
+            ui.menu_button(RichText::new("Adiar ▾").size(12.5), |ui| {
+                for m in reminders::SNOOZE_MIN {
+                    if ui.button(reminders::interval_label(m)).clicked() {
+                        act = Some(RemAction::Snooze(r.id, m));
+                    }
+                }
+            });
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&r.action).size(13.5).color(TEXT)).truncate());
+            });
+        });
+    });
+    act
+}
+
+/// Runs `add` faded in by `f` (0→1), sliding slightly from the left.
+fn faded<R>(ui: &mut Ui, f: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let shift = egui::emath::TSTransform::from_translation(vec2(-8.0 * (1.0 - f), 0.0));
+    ui.with_visual_transform(shift, |ui| {
+        ui.multiply_opacity(f);
+        add(ui)
+    })
+    .inner
+}
+
+/// "Not configured" line with an action link; returns true when the link is clicked (H8).
+fn setup_line(ui: &mut Ui, text: &str, action: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).size(12.5).color(MUTED));
+        ui.label(RichText::new("·").color(MUTED));
+        link_button(ui, action).clicked()
+    })
+    .inner
+}
+
+fn loading_line(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        spinner(ui, rect, MUTED);
+        ui.label(RichText::new("Carregando…").size(12.0).color(MUTED));
+    });
+}
+
+/// Short error and "Tentar novamente" (H9); returns true when retry is clicked.
+fn error_line(ui: &mut Ui, err: &str) -> bool {
+    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(DANGER)).truncate()).on_hover_text(err);
+    link_button(ui, "Tentar novamente").clicked()
+}
+
+/// `HH:MM` local.
+fn hhmm(unix: i64) -> String {
+    platform::local_datetime(unix).split(' ').nth(1).unwrap_or_default().to_owned()
+}
+
+/// Fluent-style on/off switch.
+fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let p = ui.painter();
+    let fill = if *on { ACCENT } else { Color32::TRANSPARENT };
+    p.rect_filled(rect, 9, fill);
+    if !*on {
+        p.rect_stroke(rect, 9, Stroke::new(1.0, MUTED), StrokeKind::Inside);
+    }
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    p.circle_filled(pos2(x, rect.center().y), 5.0, if *on { Color32::WHITE } else { MUTED });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One reminder card (R14): status line + menu, action name, pill + check/snooze/discard.
+fn reminder_card(ui: &mut Ui, r: &Reminder, now: i64, global_on: bool) -> Option<RemAction> {
+    let mut act = None;
+    let status = if !r.enabled {
+        "pausado".to_owned()
+    } else if let Some(until) = r.snoozed_until {
+        format!("adiado até {}", hhmm(until))
+    } else if let (true, Some(next)) = (global_on, r.next_tick) {
+        format!("a cada {} · próximo {}", reminders::interval_label(r.interval_min), hhmm(next))
+    } else {
+        format!("a cada {}", reminders::interval_label(r.interval_min))
+    };
+    let pill = if r.pending > 0 {
+        Some((format!("{}x", r.pending), ATTENTION))
+    } else {
+        let day = |t: i64| platform::local_datetime(t).split(' ').next().unwrap_or_default().to_owned();
+        r.last_done.filter(|&t| day(t) == day(now)).map(|t| (format!("feito {}", hhmm(t)), MUTED))
+    };
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_STROKE))
+        .corner_radius(CARD_R)
+        .inner_margin(Margin { left: 12, right: 8, top: 8, bottom: 8 })
+        .outer_margin(Margin::symmetric(CARD_MX as i8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.horizontal(|ui| {
+                let dot = if r.pending > 0 { ATTENTION } else if r.enabled && global_on { ACCENT } else { MUTED };
+                let (d, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(d.center(), 4.0, dot);
+                ui.add(egui::Label::new(RichText::new(status).size(12.0).color(MUTED)).truncate());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button(RichText::new("…").size(14.0).color(MUTED), |ui| {
+                        if ui.button("Editar").clicked() {
+                            act = Some(RemAction::Edit(r.id));
+                        }
+                        if ui.button(if r.enabled { "Pausar" } else { "Retomar" }).clicked() {
+                            act = Some(RemAction::Toggle(r.id));
+                        }
+                        if ui.button(RichText::new("Excluir").color(DANGER)).clicked() {
+                            act = Some(RemAction::Delete(r.id));
+                        }
+                    });
+                });
+            });
+            ui.add(egui::Label::new(RichText::new(&r.action).size(14.0).color(TEXT)).wrap());
+            ui.horizontal(|ui| {
+                if let Some((text, c)) = pill {
+                    let g = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), c);
+                    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 4.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 10, c.gamma_multiply(0.14));
+                    ui.painter().galley(rect.min + vec2(7.0, 2.0), g, c);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if r.pending > 0 {
+                        let done = egui::Button::new(RichText::new("✓ Feito").size(12.5).color(Color32::WHITE)).fill(BTN_PRIMARY);
+                        if ui.add(done).on_hover_text("Conclui todas as vezes acumuladas").clicked() {
+                            act = Some(RemAction::Check(r.id));
+                        }
+                        ui.menu_button(RichText::new("Adiar ▾").size(12.5), |ui| {
+                            for m in reminders::SNOOZE_MIN {
+                                if ui.button(reminders::interval_label(m)).clicked() {
+                                    act = Some(RemAction::Snooze(r.id, m));
+                                }
+                            }
+                        });
+                        if link_button(ui, "Descartar").on_hover_text("Zera sem marcar como feito").clicked() {
+                            act = Some(RemAction::Discard(r.id));
+                        }
+                    }
+                });
+            });
+        });
+    act
+}
+
 fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.add(
         egui::Label::new(RichText::new(text).size(12.0).color(ACCENT)).sense(Sense::click()),
@@ -1569,23 +2868,110 @@ fn status_pills(pr: &PullRequest) -> Vec<(String, Color32)> {
     decision.into_iter().chain(conflict).map(|(t, c)| (t.to_owned(), c)).collect()
 }
 
+/// Up to 2 link pills, then `+N` for the rest (L3, L7).
+fn capped<T>(items: &[T], pill: impl Fn(&T) -> (String, Color32)) -> Vec<(String, Color32)> {
+    let mut v: Vec<_> = items.iter().take(2).map(pill).collect();
+    if items.len() > 2 {
+        v.push((format!("+{}", items.len() - 2), MUTED));
+    }
+    v
+}
+
+/// Linked task pills on a PR card (L7, L12, L13): `<key> · <stage>`, orange with
+/// `card adiantado` when the task is in a merge stage while the PR is open; each opens its task.
+fn task_pills(tasks: &[crate::links::TaskLink]) -> Vec<(String, Color32, Option<String>)> {
+    let mut v: Vec<_> = tasks
+        .iter()
+        .take(2)
+        .map(|t| {
+            let stage = t.stage.as_deref().unwrap_or("sem etapa");
+            match t.ahead {
+                true => (format!("{} · {stage} · card adiantado", t.key), ATTENTION, Some(t.url.clone())),
+                false => (format!("{} · {stage}", t.key), MUTED, Some(t.url.clone())),
+            }
+        })
+        .collect();
+    if tasks.len() > 2 {
+        v.push((format!("+{}", tasks.len() - 2), MUTED, None));
+    }
+    v
+}
+
+/// Card pills laid out left to right, wrapping to a new row when one does not fit.
+/// Each pill may carry a url (clickable task pills on PR cards).
+struct Pills(Vec<(Arc<egui::Galley>, Color32, Rect, Option<String>)>);
+
+fn layout_pills(p: &egui::Painter, pills: Vec<(String, Color32, Option<String>)>, max_w: f32) -> Pills {
+    let (gap, mut x, mut y) = (6.0, 0.0f32, 0.0f32);
+    let mut out = Vec::new();
+    for (text, c, url) in pills {
+        let g = p.layout_no_wrap(text, FontId::proportional(11.5), c);
+        let size = g.size() + vec2(14.0, 4.0);
+        if x > 0.0 && x + size.x > max_w {
+            (x, y) = (0.0, y + size.y + 5.0);
+        }
+        out.push((g, c, Rect::from_min_size(pos2(x, y), size), url));
+        x += size.x + gap;
+    }
+    Pills(out)
+}
+
+impl Pills {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn height(&self) -> f32 {
+        self.0.iter().map(|(_, _, r, _)| r.bottom()).fold(0.0, f32::max)
+    }
+
+    /// Screen rects and urls of the clickable pills, once painted at `at`.
+    fn links(&self, at: Pos2) -> Vec<(Rect, String)> {
+        self.0.iter().filter_map(|(_, _, r, u)| Some((r.translate(at.to_vec2()), u.clone()?))).collect()
+    }
+
+    /// Clickable pills get a thin outline, and a stronger fill and outline under `hover`.
+    fn paint(self, p: &egui::Painter, at: Pos2, hover: Option<Pos2>) {
+        for (g, c, r, url) in self.0 {
+            let pill = r.translate(at.to_vec2());
+            let on = url.is_some() && hover.is_some_and(|h| pill.contains(h));
+            p.rect_filled(pill, 10, c.gamma_multiply(if on { 0.3 } else { 0.14 }));
+            if url.is_some() {
+                let edge = if on { c } else { c.gamma_multiply(0.35) };
+                p.rect_stroke(pill, 10, Stroke::new(1.0, edge), StrokeKind::Inside);
+            }
+            p.galley(pill.min + vec2(7.0, 2.0), g, if on { TEXT } else { c });
+        }
+    }
+}
+
+/// Card meta line: `repo #n`, plus ` · @author` when `author`.
+fn meta_text(repo: &str, pr: &PullRequest, author: bool) -> String {
+    if author { format!("{repo} #{} · @{}", pr.number, pr.author) } else { format!("{repo} #{}", pr.number) }
+}
+
 enum RowAction {
     None,
     Open,
+    /// A linked task pill was clicked: its ClickUp url.
+    OpenTask(String),
     /// "Revisar" clicked; the button's rect (to anchor the AI picker).
     Review(Rect),
 }
 
-/// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), then pills
-/// (open threads, review status, last AI review), and optionally a "Revisar" button.
+/// One PR item: status dot + `repo #n` (+ ` · @author` when `author`) + age, then title (max 2 rows),
+/// then pills (open threads, review status, last AI review), and optionally a "Revisar" button.
+#[allow(clippy::too_many_arguments)]
 fn pr_row(
     ui: &mut Ui,
     pr: &PullRequest,
     badge: Option<Color32>,
     now: i64,
     extra: Vec<(String, Color32)>,
+    cards: Vec<(String, Color32, Option<String>)>,
     button: bool,
     check: Option<Check>,
+    author: bool,
 ) -> RowAction {
     let p = ui.painter().clone();
     let width = ui.available_width();
@@ -1598,7 +2984,7 @@ fn pr_row(
     let meta_w = (inner_w - dot_col - time_g.size().x - 8.0).max(20.0);
     // The owner is shown by the group header; keep only the repo name here.
     let repo = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(_, r)| r);
-    let meta_g = p.layout_job(elided_job(format!("{repo} #{}", pr.number), small, MUTED, meta_w, 1));
+    let meta_g = p.layout_job(elided_job(meta_text(repo, pr, author), small, MUTED, meta_w, 1));
     let btn_g = button.then(|| p.layout_no_wrap("Revisar".into(), FontId::proportional(12.0), TEXT));
     let btn_size = btn_g.as_ref().map(|g| g.size() + vec2(18.0, 8.0));
     let title_w = (inner_w - dot_col - btn_size.map_or(0.0, |s| s.x + 10.0)).max(20.0);
@@ -1608,11 +2994,13 @@ fn pr_row(
         .map(|c| (threads_label(pr.open_threads), c))
         .into_iter()
         .chain(extra)
-        .map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c))
+        .map(|(t, c)| (t, c, None))
+        .chain(cards)
         .collect();
+    let pills = layout_pills(&p, pills, inner_w - dot_col);
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
-    let badge_h = pills.first().map_or(0.0, |(g, _)| g.size().y + 4.0 + 7.0);
+    let badge_h = if pills.is_empty() { 0.0 } else { pills.height() + 7.0 };
     let title_h = title_g.size().y.max(btn_size.map_or(0.0, |s| s.y));
     let card_h = pad_y + meta_h + 3.0 + title_h + badge_h + pad_y;
 
@@ -1625,10 +3013,18 @@ fn pr_row(
         let r = Rect::from_min_size(pos2(card.right() - pad - s.x, card.top() + pad_y + meta_h + 3.0), s);
         (r, ui.interact(r, resp.id.with("review"), Sense::click()))
     });
+    // Task pills open the card (L13); also registered after the card.
+    let pills_at = pos2(left + dot_col, card.top() + pad_y + meta_h + 3.0 + title_h + 7.0);
+    let task_hits: Vec<(egui::Response, String)> = pills
+        .links(pills_at)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (r, url))| (ui.interact(r, resp.id.with(("task", i)), Sense::click()), url))
+        .collect();
     if !ui.is_rect_visible(rect) {
         return RowAction::None;
     }
-    let hot = resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered());
+    let hot = resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered()) || task_hits.iter().any(|(h, _)| h.hovered());
     let selected = check == Some(Check::On);
     p.rect_filled(card, CARD_R, if hot { CARD_HOVER } else { CARD });
     let edge = if selected { ACCENT.gamma_multiply(0.7) } else { CARD_STROKE };
@@ -1656,13 +3052,12 @@ fn pr_row(
     y += title_h;
 
     if !pills.is_empty() {
-        y += 7.0;
-        let mut x = left + dot_col;
-        for (g, c) in pills {
-            let pill = Rect::from_min_size(pos2(x, y), g.size() + vec2(14.0, 4.0));
-            p.rect_filled(pill, 10, c.gamma_multiply(0.14));
-            p.galley(pill.min + vec2(7.0, 2.0), g, c);
-            x = pill.right() + 6.0;
+        let hover = task_hits.iter().find(|(h, _)| h.hovered()).and_then(|(h, _)| h.hover_pos());
+        pills.paint(&p, pos2(left + dot_col, y + 7.0), hover);
+    }
+    for (h, url) in task_hits {
+        if h.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Abrir card no ClickUp").clicked() {
+            return RowAction::OpenTask(url);
         }
     }
 
@@ -1677,6 +3072,147 @@ fn pr_row(
     } else {
         RowAction::None
     }
+}
+
+/// A collapsible, drag-reorderable group of a list (owner of PRs, stage of tasks).
+struct Group<'a, T> {
+    /// Identity (owner login / stage name); also what the persisted order stores.
+    key: String,
+    label: String,
+    items: Vec<&'a T>,
+    /// Selection mode: the group's check state.
+    check: Option<Check>,
+}
+
+/// Shared state for drawing one list of groups.
+struct GroupCtx<'a> {
+    /// Distinguishes lists for animation ids.
+    id: (Tab, u8),
+    /// Group being held: (key, pointer offset from its header top).
+    held: Option<(&'a str, f32)>,
+    /// Group gliding into its slot after a drop.
+    settling: Option<&'a str>,
+    sel_mode: bool,
+    released: bool,
+    pointer: Option<Pos2>,
+}
+
+#[derive(Default)]
+struct GroupEvents {
+    toggled: Option<String>,
+    /// (key, pointer offset) when a header starts being dragged.
+    drag_start: Option<(String, f32)>,
+    /// (new visible order, dropped key) when a held group is released.
+    dropped: Option<(Vec<String>, String)>,
+    /// Header clicked in selection mode.
+    header_clicked: Option<String>,
+}
+
+/// Group headers (click toggles, drag reorders with a live preview and a lifted card) and,
+/// for open groups, their items drawn by `row`.
+fn group_list<T>(
+    ui: &mut Ui,
+    groups: &mut Vec<Group<'_, T>>,
+    cx: &GroupCtx,
+    is_open: &dyn Fn(&str) -> bool,
+    row: &mut dyn FnMut(&mut Ui, &T),
+) -> GroupEvents {
+    let mut ev = GroupEvents::default();
+    let single = groups.len() == 1;
+    let held = cx.held.filter(|_| !single);
+    // The lifted group: held under the pointer, or gliding into its slot after the drop.
+    let lifted = held.map(|h| h.0).or(cx.settling.filter(|_| !single));
+    // While reordering, groups show collapsed so every slot has the same height.
+    let reordering = lifted.is_some();
+    let groups_top = ui.cursor().top();
+    let ctx = ui.ctx().clone();
+
+    // Live preview: move the held group to the slot under the pointer.
+    if let (Some((key, grab_dy)), Some(pos)) = (held, cx.pointer)
+        && let Some(from) = groups.iter().position(|g| g.key == key)
+    {
+        let g = groups.remove(from);
+        let slot = ((pos.y - grab_dy - groups_top) / HEADER_H + 0.5).floor().max(0.0) as usize;
+        groups.insert(slot.min(groups.len()), g);
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        if cx.released {
+            ev.dropped = Some((groups.iter().map(|g| g.key.clone()).collect(), key.to_owned()));
+        }
+    }
+
+    let mut ghost: Option<(Rect, &str, usize)> = None;
+    for g in groups.iter() {
+        // Selecting: every group open, header (un)checks the group, no dragging.
+        let open = single || cx.sel_mode || is_open(&g.key);
+        let sense = if single || cx.sel_mode { Sense::click() } else { Sense::click_and_drag() };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), sense);
+
+        // Slide to the new position (relative to the content, so scrolling is not animated).
+        let rel = rect.top() - groups_top;
+        let id = ui.scope_id().with(("group", cx.id, g.key.as_str()));
+        let shown = ctx.animate_value_with_time(id, rel, if reordering { ANIM } else { 0.0 });
+        let at = rect.translate(vec2(0.0, shown - rel));
+
+        if lifted == Some(g.key.as_str()) {
+            // Empty slot where the lifted group will land.
+            let s = rect.shrink2(vec2(CARD_MX, 3.0));
+            ui.painter().rect_filled(s, CARD_R, ACCENT.gamma_multiply(0.06));
+            ui.painter().rect_stroke(s, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), StrokeKind::Inside);
+            ghost = Some((rect, g.label.as_str(), g.items.len()));
+        } else if ui.is_rect_visible(at) {
+            let hover = resp.hovered() && !reordering;
+            let style = HeaderStyle {
+                open: open && !reordering,
+                grip: hover && !single && !cx.sel_mode,
+                bg: hover.then_some(CARD),
+                divider: false,
+                check: g.check,
+            };
+            paint_group_header(ui.painter(), at, &g.label, g.items.len(), style);
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() && cx.sel_mode {
+            ev.header_clicked = Some(g.key.clone());
+        } else if resp.clicked() && !single {
+            ev.toggled = Some(g.key.clone());
+        }
+        if resp.drag_started() && !single && !cx.sel_mode {
+            let dy = cx.pointer.map_or(HEADER_H / 2.0, |p| p.y - rect.top());
+            ev.drag_start = Some((g.key.clone(), dy));
+        }
+        if open && !reordering {
+            for it in &g.items {
+                row(ui, it);
+            }
+        }
+    }
+
+    // Lifted card on top: follows the pointer while held, then glides into its slot.
+    if let Some((slot, label, count)) = ghost {
+        let holding = held.is_some() && !cx.released;
+        let max_y = (groups.len() as f32 - 1.0) * HEADER_H;
+        let target = match (held, cx.pointer) {
+            (Some((_, dy)), Some(pos)) if holding => (pos.y - dy - groups_top).clamp(0.0, max_y),
+            _ => slot.top() - groups_top,
+        };
+        let y = ctx.animate_value_with_time(ui.scope_id().with(("ghost", cx.id)), target, if holding { 0.0 } else { ANIM });
+        let lift = ctx.animate_bool_with_time(ui.scope_id().with(("lift", cx.id)), holding, 0.12);
+        let card = Rect::from_min_size(pos2(slot.left(), groups_top + y), slot.size())
+            .shrink2(vec2(CARD_MX - 4.0 * lift, 1.0));
+        let p = ui.painter();
+        let shadow = egui::Shadow {
+            offset: [0, (2.0 + 4.0 * lift) as i8],
+            blur: (6.0 + 14.0 * lift) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha((70.0 + 90.0 * lift) as u8),
+        };
+        p.add(shadow.as_shape(card, CARD_R));
+        p.rect_filled(card, CARD_R, SURFACE);
+        p.rect_stroke(card, CARD_R, Stroke::new(1.0, ACCENT.gamma_multiply(0.35 + 0.5 * lift)), StrokeKind::Inside);
+        let style = HeaderStyle { open: false, grip: true, bg: None, divider: false, check: None };
+        paint_group_header(p, card, label, count, style);
+    }
+    ev
 }
 
 /// Section title inside a tab (Fluent style): colored dot + "Title · n" + hint.
@@ -1937,6 +3473,30 @@ mod tests {
     }
 
     #[test]
+    fn stage_groups_follow_drag_then_board_order_without_stage_last() {
+        let raw = |id: &str, stage: Option<&str>| {
+            let fields = stage.map(|v| {
+                serde_json::json!([{ "name": "Etapa", "value": v, "type_config": { "options": [
+                    { "id": "a", "name": "Dev", "orderindex": 0 },
+                    { "id": "b", "name": "QA", "orderindex": 1 },
+                    { "id": "c", "name": "Review", "orderindex": 2 }
+                ]}}])
+            });
+            serde_json::json!({ "id": id, "name": id, "date_updated": "0", "custom_fields": fields })
+        };
+        let cfg = clickup::ClickUpConfig { stage_field: "Etapa".into(), ..Default::default() };
+        let raw = [raw("1", None), raw("2", Some("c")), raw("3", Some("a")), raw("4", Some("b")), raw("5", Some("a"))];
+        let tasks = clickup::build_tasks(&raw, &cfg);
+        let keys = |order: &[String]| -> Vec<(String, usize)> {
+            group_by_stage(&tasks.items, &tasks.stages, order).into_iter().map(|(k, v)| (k, v.len())).collect()
+        };
+        let k = |v: &[(&str, usize)]| v.iter().map(|(a, n)| (a.to_string(), *n)).collect::<Vec<_>>();
+        assert_eq!(keys(&[]), k(&[("Dev", 2), ("QA", 1), ("Review", 1), ("", 1)]));
+        // A dragged order wins, still with "Sem etapa" last.
+        assert_eq!(keys(&["review".into(), "".into()]), k(&[("Review", 1), ("Dev", 2), ("QA", 1), ("", 1)]));
+    }
+
+    #[test]
     fn groups_viewer_first_then_owners_alphabetically() {
         let pr = |repo: &str, n: u64| PullRequest {
             repo: repo.into(),
@@ -1950,6 +3510,8 @@ mod tests {
             open_threads: 0,
             decision: Default::default(),
             conflict: false,
+            branch: String::new(),
+            merged: false,
         };
         let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5)];
         let g = group_by_owner(&items, "me", &[]);

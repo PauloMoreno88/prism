@@ -1,11 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod clickup;
 mod config;
 mod github;
+mod home;
+mod links;
 mod model;
 mod platform;
+mod reminders;
 mod review;
+mod toast;
 mod worker;
 
 use std::sync::mpsc;

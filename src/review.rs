@@ -102,6 +102,8 @@ pub fn pr_from_url(url: &str) -> Option<PullRequest> {
         open_threads: 0,
         decision: Default::default(),
         conflict: false,
+        branch: String::new(),
+        merged: false,
     })
 }
 
@@ -195,21 +197,16 @@ fn is_codex(command: &str) -> bool {
     file.to_ascii_lowercase().starts_with("codex")
 }
 
-/// Program + arguments: the agent runs on its own, without full access to the machine.
+/// Program + arguments: the agent runs unattended, with its approvals decided automatically
+/// (no prompts for the user) instead of skipped.
 pub fn agent_argv(agent: &Agent, prompt: &str) -> Vec<String> {
     let cmd = agent.command.trim().to_owned();
     if is_codex(&cmd) {
         // Approvals go through Codex's automatic review, in the workspace-write sandbox.
         vec![cmd, "--approve-for-me".into(), prompt.into()]
     } else {
-        vec![
-            cmd,
-            prompt.into(),
-            "--permission-mode".into(),
-            "acceptEdits".into(),
-            "--allowedTools".into(),
-            "Bash(gh:*),Bash(git:*),Bash(bash:*),Bash(jq:*)".into(),
-        ]
+        // Claude Code's auto mode: a classifier approves safe actions on its own.
+        vec![cmd, prompt.into(), "--permission-mode".into(), "auto".into()]
     }
 }
 
@@ -316,6 +313,8 @@ mod tests {
             open_threads: 0,
             decision: Default::default(),
             conflict: false,
+            branch: String::new(),
+            merged: false,
         }
     }
 
@@ -330,9 +329,7 @@ mod tests {
         let codex = Agent { name: "codex".into(), command: "codex.cmd".into() };
         assert_eq!(agent_argv(&codex, "p"), ["codex.cmd", "--approve-for-me", "p"]);
         let claude = Agent { name: "my-claude".into(), command: "C:\\bin\\my-claude.cmd".into() };
-        let a = agent_argv(&claude, "p");
-        assert_eq!(a[..4], ["C:\\bin\\my-claude.cmd", "p", "--permission-mode", "acceptEdits"]);
-        assert!(a[5].contains("Bash(gh:*)"));
+        assert_eq!(agent_argv(&claude, "p"), ["C:\\bin\\my-claude.cmd", "p", "--permission-mode", "auto"]);
     }
 
     #[test]
