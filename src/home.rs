@@ -113,6 +113,8 @@ mod tests {
             open_threads: 0,
             decision: Decision::Pending,
             conflict: false,
+            branch: String::new(),
+            merged: false,
         }
     }
 

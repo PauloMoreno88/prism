@@ -17,7 +17,7 @@ finished yet, in the same flyout and visual language, so one glance covers code 
 - Background refresh of both sides on the existing interval.
 
 ## Out of scope (this version)
-- Linking tasks and PRs (e.g. `AG-123` in a PR title/branch) — next phase.
+- Linking tasks and PRs (e.g. `AG-123` in a PR title/branch) — see `SPEC-links.md`.
 - Any write action on ClickUp (change status, comment, assign).
 - Per-space/list filtering, more than one workspace at a time, OAuth.
 - Tabs on the ClickUp side.
@@ -85,5 +85,5 @@ finished yet, in the same flyout and visual language, so one glance covers code 
 - C7: no stage pill, since each card already sits under its stage group.
 
 ## Next phases
-- Link tasks ↔ PRs by task id in PR title/branch (pill on both sides).
+- ~~Link tasks ↔ PRs by task id in PR title/branch~~ — done, `SPEC-links.md`.
 - Filter by space/list; per-stage notifications.

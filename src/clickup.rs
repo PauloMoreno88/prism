@@ -29,6 +29,8 @@ pub struct ClickUpConfig {
     pub stage_field: String,
     /// Stage meaning "done": tasks in it are hidden.
     pub done_stage: String,
+    /// Stage from which a task's PR should be merged (task links, L4/L5); empty = not set.
+    pub merge_stage: String,
     /// Stage groups order set by dragging (lowercase names).
     pub stage_order: Vec<String>,
 }
@@ -230,7 +232,7 @@ fn parse_teams(data: &Value) -> Vec<Team> {
         .unwrap_or_default()
 }
 
-fn norm(s: &str) -> String {
+pub fn norm(s: &str) -> String {
     s.trim().to_lowercase()
 }
 

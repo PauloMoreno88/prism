@@ -12,6 +12,8 @@ const MSG_NO_AUTH: &str = "GitHub CLI não autenticado. Rode `gh auth login`.";
 const MSG_BAD_TOKEN: &str = "Token inválido. Rode `gh auth login`.";
 const MSG_RATE_LIMIT: &str = "Limite de requisições do GitHub atingido. Tente novamente mais tarde.";
 const MAX_REPO_PAGES: usize = 20;
+/// How far back merged PRs are fetched for task links.
+const MERGED_DAYS: i64 = 30;
 
 /// Runs `gh auth token` (no console window); falls back to env GITHUB_TOKEN.
 pub fn get_token() -> Result<String, String> {
@@ -54,9 +56,14 @@ impl Client {
         Self { token }
     }
 
-    /// All open PRs for R1/R2/R3a/R3b, unfiltered.
+    /// All open PRs for R1/R2/R3a/R3b/R11, plus recently merged ones (task links), unfiltered.
     pub fn fetch_snapshot(&self) -> Result<Snapshot, String> {
-        let data = self.graphql(SNAPSHOT_QUERY, json!({}))?;
+        let since = iso_date(now_unix() - MERGED_DAYS * 86_400);
+        let vars = json!({
+            "mergedMine": format!("is:pr is:merged author:@me merged:>={since} archived:false"),
+            "mergedReviewed": format!("is:pr is:merged reviewed-by:@me -author:@me merged:>={since} archived:false"),
+        });
+        let data = self.graphql(SNAPSHOT_QUERY, vars)?;
         let mut s = parse_snapshot(&data)?;
         s.fetched_at = now_unix();
         Ok(s)
@@ -151,6 +158,7 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
         threads_started: keep(s.threads_started),
         ready_mine: keep(s.ready_mine),
         ready_reviewed: keep(s.ready_reviewed),
+        merged: keep(s.merged),
         fetched_at: s.fetched_at,
         viewer: s.viewer,
     }
@@ -161,8 +169,14 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
 // ---------------------------------------------------------------------------
 
 const SNAPSHOT_QUERY: &str = r#"
-query {
+query($mergedMine: String!, $mergedReviewed: String!) {
   viewer { login }
+  mergedMine: search(type: ISSUE, first: 50, query: $mergedMine) {
+    nodes { ...Pr }
+  }
+  mergedReviewed: search(type: ISSUE, first: 50, query: $mergedReviewed) {
+    nodes { ...Pr }
+  }
   mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
     nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
   }
@@ -174,7 +188,7 @@ query {
   }
 }
 fragment Pr on PullRequest {
-  number title url isDraft createdAt updatedAt
+  number title url isDraft createdAt updatedAt headRefName merged
   author { login }
   repository { nameWithOwner }
 }
@@ -307,7 +321,14 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         }
     }
 
-    for v in [&mut threads_started, &mut ready_reviewed] {
+    // Task links: optional sections (older fixtures and partial responses lack them).
+    let mut merged: Vec<PullRequest> = ["mergedMine", "mergedReviewed"]
+        .iter()
+        .filter_map(|a| data.pointer(&format!("/{a}/nodes")).and_then(Value::as_array))
+        .flatten()
+        .filter_map(parse_pr)
+        .collect();
+    for v in [&mut threads_started, &mut ready_reviewed, &mut merged] {
         let mut seen = HashSet::new();
         v.retain(|p| seen.insert(p.url.clone()));
     }
@@ -319,6 +340,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         threads_started,
         ready_mine,
         ready_reviewed,
+        merged,
         fetched_at: 0,
         viewer: viewer.to_string(),
     };
@@ -379,6 +401,8 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
             _ => Decision::Pending,
         },
         conflict: s("/mergeable") == Some("CONFLICTING"),
+        branch: s("/headRefName").unwrap_or_default().to_string(),
+        merged: n.get("merged").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -426,6 +450,12 @@ pub fn parse_repos_page(data: &Value) -> Result<(Vec<RepoInfo>, Option<String>),
 // ---------------------------------------------------------------------------
 // Time
 // ---------------------------------------------------------------------------
+
+/// `YYYY-MM-DD` (UTC) of a unix time, for search qualifiers.
+fn iso_date(unix: i64) -> String {
+    let (y, m, d) = crate::platform::civil_from_days(unix.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -603,6 +633,34 @@ mod tests {
         let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
         assert_eq!(nums(&s.ready_mine), vec![3]);
         assert_eq!(nums(&s.ready_reviewed), vec![23]);
+    }
+
+    #[test]
+    fn merged_prs_parsed_deduped_and_filtered() {
+        let merged = |repo: &str, n: u64| {
+            let mut p = pr(repo, n, "me", "2024-05-01T00:00:00Z", vec![]);
+            p["merged"] = json!(true);
+            p["headRefName"] = json!(format!("feat/AB-{n}"));
+            p
+        };
+        let mut d = fixture();
+        d["mergedMine"] = json!({ "nodes": [merged("org/c", 31), {}] });
+        d["mergedReviewed"] = json!({ "nodes": [merged("org/b", 33), merged("org/c", 31)] });
+        let s = parse_snapshot(&d).unwrap();
+        assert_eq!(s.merged.iter().map(|p| p.number).collect::<Vec<_>>(), vec![31, 33]);
+        assert!(s.merged.iter().all(|p| p.merged));
+        assert_eq!(s.merged[0].branch, "feat/AB-31");
+        assert!(s.mine.iter().all(|p| !p.merged && p.branch.is_empty()));
+        let repos: RepoSet = ["org/b".to_string()].into_iter().collect();
+        assert_eq!(filter_snapshot(s, &repos).merged.len(), 1);
+        // Older responses without the merged sections still parse.
+        assert!(parse_snapshot(&fixture()).unwrap().merged.is_empty());
+    }
+
+    #[test]
+    fn iso_date_of_unix() {
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(951_827_696), "2000-02-29");
     }
 
     #[test]

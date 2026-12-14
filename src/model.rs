@@ -21,6 +21,10 @@ pub struct PullRequest {
     pub decision: Decision,
     /// Merge conflict with the base branch; fetched like `decision`.
     pub conflict: bool,
+    /// Head branch name (task links, L1).
+    pub branch: String,
+    /// Already merged (only in `Snapshot::merged`).
+    pub merged: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,6 +50,8 @@ pub struct Snapshot {
     pub ready_mine: Vec<PullRequest>,
     /// R11b: other people's non-draft PRs the user reviewed, with no unresolved thread.
     pub ready_reviewed: Vec<PullRequest>,
+    /// PRs merged in the last 30 days that the user authored or reviewed (task links only).
+    pub merged: Vec<PullRequest>,
     /// Unix seconds when fetched.
     pub fetched_at: i64,
     /// Login of the authenticated user (repos owned by it are grouped as "mine").

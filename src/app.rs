@@ -1,6 +1,7 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
 use crate::clickup::{self, Task};
+use crate::links::{Links, PrState as LinkState};
 use crate::home;
 use crate::config::{Config, Source};
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
@@ -166,6 +167,8 @@ pub struct GhApp {
 
     /// ClickUp side: last tasks, refresh state, whether a token is stored, workspaces.
     tasks: Option<clickup::Tasks>,
+    /// Task ↔ PR links, rebuilt whenever either side changes (SPEC-links).
+    links: Links,
     tasks_loading: bool,
     tasks_error: Option<String>,
     has_token: bool,
@@ -286,6 +289,7 @@ impl GhApp {
             repos_error: None,
             has_token,
             tasks: None,
+            links: Links::default(),
             // The worker starts by refreshing both sides.
             tasks_loading: has_token,
             tasks_error: None,
@@ -628,6 +632,12 @@ impl GhApp {
         }
     }
 
+    /// Rebuilds the task ↔ PR links from the current snapshot and tasks.
+    fn relink(&mut self) {
+        let (items, stages) = self.tasks.as_ref().map_or((&[][..], &[][..]), |t| (&t.items[..], &t.stages[..]));
+        self.links = Links::build(self.snapshot.as_ref(), items, stages, &self.config.clickup.merge_stage);
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
@@ -638,6 +648,7 @@ impl GhApp {
                     self.snapshot = Some(s);
                     self.loading = false;
                     self.error = None;
+                    self.relink();
                 }
                 Event::Closed(urls) => {
                     if !urls.is_empty() {
@@ -658,6 +669,7 @@ impl GhApp {
                     self.tasks = Some(t);
                     self.tasks_loading = false;
                     self.tasks_error = None;
+                    self.relink();
                 }
                 Event::TasksError(e) => {
                     self.tasks_loading = false;
@@ -1082,6 +1094,8 @@ impl GhApp {
                         let pills = matches!(tab, Tab::Mine | Tab::Ready);
                         let mut extra = if pills { status_pills(pr) } else { Vec::new() };
                         extra.extend(rec.map(review_pill));
+                        let tasks = self.links.tasks_of(&pr.url);
+                        extra.extend(capped(tasks, |t| (format!("{} · {}", t.key, t.stage.as_deref().unwrap_or("sem etapa")), MUTED)));
                         let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
                         match pr_row(ui, pr, sec.badge, now, extra, button, check, author) {
                             RowAction::Open if sel_mode => {
@@ -1286,7 +1300,7 @@ impl GhApp {
                 // Stage groups start open; the set holds the collapsed ones.
                 let is_open = |k: &str| !self.expanded.contains(&(Tab::Tasks, SI, k.to_owned()));
                 ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, t| {
-                    if task_row(ui, t, now) {
+                    if task_row(ui, t, now, &self.links) {
                         clicked = Some(t.url.clone());
                     }
                 });
@@ -1454,7 +1468,12 @@ impl GhApp {
                 };
                 let end = home::day_end(now, &hhmm(now));
                 let c = home::due_counts(&tasks.items, now, end);
-                let tiles = [(c.overdue, "atrasadas", DANGER, ()), (c.today, "vence hoje", ATTENTION, ()), (c.week, "na semana", ACCENT, ())];
+                let tiles = [
+                    (c.overdue, "atrasadas", DANGER, ()),
+                    (c.today, "vence hoje", ATTENTION, ()),
+                    (c.week, "na semana", ACCENT, ()),
+                    (self.links.alert_count(), "mover", ATTENTION, ()),
+                ];
                 if tile_row(ui, &tiles, count).is_some() {
                     go = Some((Source::ClickUp, None));
                 }
@@ -1955,6 +1974,7 @@ impl eframe::App for GhApp {
                     let c = &mut s.draft.clickup;
                     c.stage_field = c.stage_field.trim().to_owned();
                     c.done_stage = c.done_stage.trim().to_owned();
+                    c.merge_stage = c.merge_stage.trim().to_owned();
                     let token = s.token.trim().to_owned();
                     let stored = if s.remove_token {
                         platform::delete_secret(clickup::CRED_TARGET);
@@ -1972,6 +1992,7 @@ impl eframe::App for GhApp {
                             }
                             self.has_token = has_token;
                             self.config = s.draft.clone();
+                            self.relink();
                             self.error = None;
                             self.loading = true;
                             self.tasks_loading = has_token;
@@ -2368,6 +2389,12 @@ fn clickup_settings_ui(ui: &mut Ui, s: &mut Settings, has_token: bool, teams: Op
             ui.add(egui::TextEdit::singleline(&mut c.stage_field).desired_width(f32::INFINITY));
             field(ui, "Etapa concluída", "Cards nesta etapa não aparecem. Cards fechados nunca aparecem.");
             ui.add(egui::TextEdit::singleline(&mut c.done_stage).desired_width(f32::INFINITY));
+            field(
+                ui,
+                "Etapa de merge",
+                "Opcional. Daqui em diante o PR do card já deve estar mergeado (o id do card no título ou branch liga os dois).",
+            );
+            ui.add(egui::TextEdit::singleline(&mut c.merge_stage).desired_width(f32::INFINITY));
             ui.add_space(8.0);
         });
     });
@@ -2375,7 +2402,7 @@ fn clickup_settings_ui(ui: &mut Ui, s: &mut Settings, has_token: bool, teams: Op
 
 /// One task card: dot + id (and `↳ parent`) + age, title (max 2 rows), due date pill (C7).
 /// Returns true when clicked.
-fn task_row(ui: &mut Ui, t: &Task, now: i64) -> bool {
+fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
     let p = ui.painter().clone();
     let width = ui.available_width();
     let (mx, my, pad, pad_y, dot_col) = (CARD_MX, 3.0, 12.0, 10.0, 16.0);
@@ -2395,10 +2422,20 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64) -> bool {
         let day = platform::local_datetime(at).split(' ').next().unwrap_or_default().to_owned();
         if at < now { (format!("atrasada · {day}"), DANGER) } else { (format!("prazo · {day}"), MUTED) }
     });
-    let pill_g = due.map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c));
+    // Alert first, then the linked PRs, then the due date (L3, L6).
+    let alert = links.alert_of(&t.id).map(|a| (a.label().to_owned(), ATTENTION));
+    let prs = capped(links.prs_of(&t.id), |l| {
+        let c = match l.state {
+            LinkState::Approved => OPEN,
+            LinkState::Merged => ACCENT,
+            _ => MUTED,
+        };
+        (format!("PR #{} · {}", l.number, l.state.label()), c)
+    });
+    let pills = layout_pills(&p, alert.into_iter().chain(prs).chain(due).collect(), inner_w - dot_col);
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
-    let pill_h = pill_g.as_ref().map_or(0.0, |(g, _)| g.size().y + 4.0 + 7.0);
+    let pill_h = if pills.is_empty() { 0.0 } else { pills.height() + 7.0 };
     let card_h = pad_y + meta_h + 3.0 + title_g.size().y + pill_h + pad_y;
     let (rect, _) = ui.allocate_exact_size(vec2(width, card_h + 2.0 * my), Sense::hover());
     let card = rect.shrink2(vec2(mx, my));
@@ -2418,11 +2455,8 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64) -> bool {
     let title_h = title_g.size().y;
     p.galley(pos2(left + dot_col, y), title_g, TEXT);
     y += title_h;
-    if let Some((g, c)) = pill_g {
-        y += 7.0;
-        let pill = Rect::from_min_size(pos2(left + dot_col, y), g.size() + vec2(14.0, 4.0));
-        p.rect_filled(pill, 10, c.gamma_multiply(0.14));
-        p.galley(pill.min + vec2(7.0, 2.0), g, c);
+    if !pills.is_empty() {
+        pills.paint(&p, pos2(left + dot_col, y + 7.0));
     }
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked()
 }
@@ -2763,6 +2797,51 @@ fn status_pills(pr: &PullRequest) -> Vec<(String, Color32)> {
     decision.into_iter().chain(conflict).map(|(t, c)| (t.to_owned(), c)).collect()
 }
 
+/// Up to 2 link pills, then `+N` for the rest (L3, L7).
+fn capped<T>(items: &[T], pill: impl Fn(&T) -> (String, Color32)) -> Vec<(String, Color32)> {
+    let mut v: Vec<_> = items.iter().take(2).map(pill).collect();
+    if items.len() > 2 {
+        v.push((format!("+{}", items.len() - 2), MUTED));
+    }
+    v
+}
+
+/// Card pills laid out left to right, wrapping to a new row when one does not fit.
+struct Pills(Vec<(Arc<egui::Galley>, Color32, Rect)>);
+
+fn layout_pills(p: &egui::Painter, pills: Vec<(String, Color32)>, max_w: f32) -> Pills {
+    let (gap, mut x, mut y) = (6.0, 0.0f32, 0.0f32);
+    let mut out = Vec::new();
+    for (text, c) in pills {
+        let g = p.layout_no_wrap(text, FontId::proportional(11.5), c);
+        let size = g.size() + vec2(14.0, 4.0);
+        if x > 0.0 && x + size.x > max_w {
+            (x, y) = (0.0, y + size.y + 5.0);
+        }
+        out.push((g, c, Rect::from_min_size(pos2(x, y), size)));
+        x += size.x + gap;
+    }
+    Pills(out)
+}
+
+impl Pills {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn height(&self) -> f32 {
+        self.0.iter().map(|(_, _, r)| r.bottom()).fold(0.0, f32::max)
+    }
+
+    fn paint(self, p: &egui::Painter, at: Pos2) {
+        for (g, c, r) in self.0 {
+            let pill = r.translate(at.to_vec2());
+            p.rect_filled(pill, 10, c.gamma_multiply(0.14));
+            p.galley(pill.min + vec2(7.0, 2.0), g, c);
+        }
+    }
+}
+
 /// Card meta line: `repo #n`, plus ` · @author` when `author`.
 fn meta_text(repo: &str, pr: &PullRequest, author: bool) -> String {
     if author { format!("{repo} #{} · @{}", pr.number, pr.author) } else { format!("{repo} #{}", pr.number) }
@@ -2809,11 +2888,11 @@ fn pr_row(
         .map(|c| (threads_label(pr.open_threads), c))
         .into_iter()
         .chain(extra)
-        .map(|(text, c)| (p.layout_no_wrap(text, FontId::proportional(11.5), c), c))
         .collect();
+    let pills = layout_pills(&p, pills, inner_w - dot_col);
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
-    let badge_h = pills.first().map_or(0.0, |(g, _)| g.size().y + 4.0 + 7.0);
+    let badge_h = if pills.is_empty() { 0.0 } else { pills.height() + 7.0 };
     let title_h = title_g.size().y.max(btn_size.map_or(0.0, |s| s.y));
     let card_h = pad_y + meta_h + 3.0 + title_h + badge_h + pad_y;
 
@@ -2857,14 +2936,7 @@ fn pr_row(
     y += title_h;
 
     if !pills.is_empty() {
-        y += 7.0;
-        let mut x = left + dot_col;
-        for (g, c) in pills {
-            let pill = Rect::from_min_size(pos2(x, y), g.size() + vec2(14.0, 4.0));
-            p.rect_filled(pill, 10, c.gamma_multiply(0.14));
-            p.galley(pill.min + vec2(7.0, 2.0), g, c);
-            x = pill.right() + 6.0;
-        }
+        pills.paint(&p, pos2(left + dot_col, y + 7.0));
     }
 
     if let Some((r, b)) = btn
@@ -3316,6 +3388,8 @@ mod tests {
             open_threads: 0,
             decision: Default::default(),
             conflict: false,
+            branch: String::new(),
+            merged: false,
         };
         let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5)];
         let g = group_by_owner(&items, "me", &[]);

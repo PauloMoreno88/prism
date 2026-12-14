@@ -102,6 +102,8 @@ pub fn pr_from_url(url: &str) -> Option<PullRequest> {
         open_threads: 0,
         decision: Default::default(),
         conflict: false,
+        branch: String::new(),
+        merged: false,
     })
 }
 
@@ -311,6 +313,8 @@ mod tests {
             open_threads: 0,
             decision: Default::default(),
             conflict: false,
+            branch: String::new(),
+            merged: false,
         }
     }
 
