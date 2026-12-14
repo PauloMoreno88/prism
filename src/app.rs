@@ -75,6 +75,8 @@ enum Tab {
     Mine,
     Review,
     Threads,
+    /// Reviewed PRs with nothing left open: waiting for approval/merge.
+    Ready,
     /// The ClickUp list (not a GitHub tab; keys its groups and animations).
     Tasks,
 }
@@ -604,8 +606,14 @@ impl GhApp {
 
     /// After a refresh: ask GitHub about reviewed PRs no longer listed, to forget merged/closed ones.
     fn check_vanished(&self, snap: &Snapshot) {
-        let listed: HashSet<&str> = [&snap.mine, &snap.review_requested, &snap.threads_on_mine, &snap.threads_started]
-            .into_iter()
+        let listed: HashSet<&str> = [
+            &snap.mine,
+            &snap.review_requested,
+            &snap.threads_on_mine,
+            &snap.threads_started,
+            &snap.ready_reviewed,
+        ]
+        .into_iter()
             .flatten()
             .map(|p| p.url.as_str())
             .collect();
@@ -799,12 +807,17 @@ impl GhApp {
         if self.settings.is_none() && source == Some(Source::GitHub) {
             ui.add_space(4.0);
             let counts = self.snapshot.as_ref().map(|s| {
-                [s.mine.len(), s.review_requested.len(), s.threads_on_mine.len() + s.threads_started.len()]
+                [
+                    s.mine.len(),
+                    s.review_requested.len(),
+                    s.threads_on_mine.len() + s.threads_started.len(),
+                    s.ready_mine.len() + s.ready_reviewed.len(),
+                ]
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 for (i, (tab, label)) in
-                    [(Tab::Mine, "Meus"), (Tab::Review, "Revisão"), (Tab::Threads, "Apontamentos")]
+                    [(Tab::Mine, "Meus"), (Tab::Review, "Revisão"), (Tab::Threads, "Apontamentos"), (Tab::Ready, "Prontos")]
                         .into_iter()
                         .enumerate()
                 {
@@ -964,7 +977,7 @@ impl GhApp {
             }
         }
 
-        // Sections of the current tab; only "Apontamentos" has two (with titled headers).
+        // Sections of the current tab; "Apontamentos" and "Prontos" have two (with titled headers).
         let sections: Vec<Section> = match self.tab {
             // `Tasks` is never a GitHub tab.
             Tab::Mine | Tab::Tasks => vec![Section::plain(&snap.mine)],
@@ -981,11 +994,24 @@ impl GhApp {
                     badge: Some(ACCENT),
                 },
             ],
+            Tab::Ready => vec![
+                Section {
+                    items: &snap.ready_mine,
+                    header: Some(("Meus PRs", "prontos para merge")),
+                    badge: None,
+                },
+                Section {
+                    items: &snap.ready_reviewed,
+                    header: Some(("Que revisei", "aprovar e fazer merge")),
+                    badge: None,
+                },
+            ],
         };
         let empty_hint = match self.tab {
             Tab::Mine | Tab::Tasks => "Você não tem PRs abertos.",
             Tab::Review => "Nenhuma revisão pendente.",
             Tab::Threads => "Nenhum apontamento em aberto.",
+            Tab::Ready => "Nenhum PR pronto para subir.",
         };
 
         let mut clicked: Option<String> = None;
@@ -1053,7 +1079,8 @@ impl GhApp {
                             (true, true) => Check::On,
                             (true, false) => Check::Off,
                         });
-                        let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
+                        let pills = matches!(tab, Tab::Mine | Tab::Ready);
+                        let mut extra = if pills { status_pills(pr) } else { Vec::new() };
                         extra.extend(rec.map(review_pill));
                         let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
                         match pr_row(ui, pr, sec.badge, now, extra, button, check, author) {

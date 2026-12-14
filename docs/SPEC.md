@@ -43,11 +43,13 @@ A lightweight, secure native Windows app **pinned to the taskbar** like any othe
 | R3b | "Open threads": other people's PRs with ≥1 unresolved thread **started by the user**. |
 | R4 | Every list is filtered by the repositories selected in the settings. |
 | R5 | Settings list accessible repos (owner, collaborator, org member) with search and checkboxes; saved to `config.json`. |
-| R6 | Each item shows `owner/repo`, `#number`, title, time since update and open thread count (when applicable). Clicking opens the PR in the browser. |
+| R6 | Each item shows `owner/repo`, `#number`, `@author` (omitted on the user's own PRs), title, time since update and open thread count (when applicable). Clicking opens the PR in the browser. |
 | R7 | Automatic refresh every N minutes (default 5) and a "Refresh" button. |
 | R8 | Taskbar behavior described above (pinnable, single instance, minimizes on focus loss). |
 | R9 | Clear states: loading, empty, error (e.g. `gh` not logged in, offline, rate limit). |
 | R10 | Minimal dark UI in GitHub style (Primer dark palette: `#0d1117`, `#161b22`, `#30363d`, `#e6edf3`, `#7d8590`, `#4493f8`, `#3fb950`, `#d29922`, `#f85149`); system Segoe UI font. |
+| R11a | "Prontos": the user's non-draft PRs with ≥1 review by someone else and no unresolved thread (also listed in "Meus"). |
+| R11b | "Prontos": other people's non-draft PRs the user reviewed (`reviewed-by:@me`) with no unresolved thread, by anyone. |
 
 ## Security requirements
 | ID | Requirement |

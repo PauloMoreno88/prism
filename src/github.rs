@@ -149,6 +149,8 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
         review_requested: keep(s.review_requested),
         threads_on_mine: keep(s.threads_on_mine),
         threads_started: keep(s.threads_started),
+        ready_mine: keep(s.ready_mine),
+        ready_reviewed: keep(s.ready_reviewed),
         fetched_at: s.fetched_at,
         viewer: s.viewer,
     }
@@ -162,13 +164,13 @@ const SNAPSHOT_QUERY: &str = r#"
 query {
   viewer { login }
   mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable } }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
   }
   review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
     nodes { ...Pr }
   }
   reviewed: search(type: ISSUE, first: 50, query: "is:pr is:open reviewed-by:@me -author:@me archived:false") {
-    nodes { ...PrThreads }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable } }
   }
 }
 fragment Pr on PullRequest {
@@ -269,12 +271,16 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
 
     let mut mine = Vec::new();
     let mut threads_on_mine = Vec::new();
+    let mut ready_mine = Vec::new();
     for n in nodes("mine")? {
         if let Some(pr) = parse_pr(n) {
             // R3a: user's PR with any unresolved thread.
             let open = count_threads(n, |_| true);
             if open > 0 {
                 threads_on_mine.push(PullRequest { open_threads: open, ..pr.clone() });
+            } else if !pr.is_draft && reviewed_by_other(n, viewer) {
+                // R11a: reviewed by someone else and nothing left open.
+                ready_mine.push(pr.clone());
             }
             mine.push(pr);
         }
@@ -284,32 +290,57 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         nodes("review")?.iter().filter_map(parse_pr).collect();
 
     let mut threads_started = Vec::new();
+    let mut ready_reviewed = Vec::new();
     for n in nodes("reviewed")? {
         if let Some(pr) = parse_pr(n) {
+            if pr.author == viewer {
+                continue;
+            }
             // R3b: unresolved threads started by the viewer on someone else's PR.
             let open = count_threads(n, |starter| starter == Some(viewer));
-            if open > 0 && pr.author != viewer {
+            if open > 0 {
                 threads_started.push(PullRequest { open_threads: open, ..pr });
+            } else if !pr.is_draft && count_threads(n, |_| true) == 0 {
+                // R11b: reviewed by the viewer and no thread open, by anyone.
+                ready_reviewed.push(pr);
             }
         }
     }
 
-    let mut seen = HashSet::new();
-    threads_started.retain(|p| seen.insert(p.url.clone()));
+    for v in [&mut threads_started, &mut ready_reviewed] {
+        let mut seen = HashSet::new();
+        v.retain(|p| seen.insert(p.url.clone()));
+    }
 
     let mut s = Snapshot {
         mine,
         review_requested,
         threads_on_mine,
         threads_started,
+        ready_mine,
+        ready_reviewed,
         fetched_at: 0,
         viewer: viewer.to_string(),
     };
-    for v in [&mut s.mine, &mut s.review_requested, &mut s.threads_on_mine, &mut s.threads_started] {
+    for v in [
+        &mut s.mine,
+        &mut s.review_requested,
+        &mut s.threads_on_mine,
+        &mut s.threads_started,
+        &mut s.ready_mine,
+        &mut s.ready_reviewed,
+    ] {
         // Ready for review before drafts; newest opened first within each.
         v.sort_by_key(|p| (p.is_draft, std::cmp::Reverse(p.created_at)));
     }
     Ok(s)
+}
+
+/// Whether someone other than `viewer` left a review (any state) on the PR.
+fn reviewed_by_other(pr: &Value, viewer: &str) -> bool {
+    pr.pointer("/latestReviews/nodes").and_then(Value::as_array).is_some_and(|rs| {
+        rs.iter().any(|r| r.pointer("/author/login").and_then(Value::as_str).is_some_and(|a| a != viewer))
+    })
 }
 
 /// Counts unresolved review threads whose first comment author passes `pred`.
@@ -552,6 +583,26 @@ mod tests {
         assert!(s.threads_started.iter().all(|p| p.author != "me"));
         let n = s.threads_on_mine.iter().filter(|p| p.url.ends_with("me/a/pull/2")).count();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn r11_ready_needs_a_review_and_no_open_thread() {
+        let review = |by: &str| json!({ "nodes": [ { "author": { "login": by } } ] });
+        let mut d = fixture();
+        // #3 (no open thread) reviewed by bob -> ready; #1 only self-reviewed -> not ready.
+        d["mine"]["nodes"][0]["latestReviews"] = review("me");
+        d["mine"]["nodes"][2]["latestReviews"] = review("bob");
+        // #2 has open threads -> never ready, even if reviewed.
+        d["mine"]["nodes"][1]["latestReviews"] = review("bob");
+        // Reviewed by me: #23 nothing open -> ready; #21 open thread by bob -> not; #24 draft -> not.
+        d["reviewed"]["nodes"].as_array_mut().unwrap().extend([
+            pr("org/c", 23, "ann", "2024-05-01T00:00:00Z", vec![thread(true, Some("me"))]),
+            pr("org/c", 24, "ann", "2024-05-02T00:00:00Z", vec![]),
+        ]);
+        let s = parse_snapshot(&d).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.ready_mine), vec![3]);
+        assert_eq!(nums(&s.ready_reviewed), vec![23]);
     }
 
     #[test]

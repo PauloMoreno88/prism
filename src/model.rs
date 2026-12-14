@@ -17,9 +17,9 @@ pub struct PullRequest {
     pub is_draft: bool,
     /// Unresolved review threads relevant to the section (0 when not applicable).
     pub open_threads: u32,
-    /// Review decision; only fetched for the user's own PRs.
+    /// Review decision; only fetched for the user's own PRs and the ones they reviewed.
     pub decision: Decision,
-    /// Merge conflict with the base branch; only fetched for the user's own PRs.
+    /// Merge conflict with the base branch; fetched like `decision`.
     pub conflict: bool,
 }
 
@@ -42,6 +42,10 @@ pub struct Snapshot {
     pub threads_on_mine: Vec<PullRequest>,
     /// R3b: other people's PRs with unresolved threads started by the user.
     pub threads_started: Vec<PullRequest>,
+    /// R11a: the user's non-draft PRs reviewed by someone else, with no unresolved thread.
+    pub ready_mine: Vec<PullRequest>,
+    /// R11b: other people's non-draft PRs the user reviewed, with no unresolved thread.
+    pub ready_reviewed: Vec<PullRequest>,
     /// Unix seconds when fetched.
     pub fetched_at: i64,
     /// Login of the authenticated user (repos owned by it are grouped as "mine").
