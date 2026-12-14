@@ -15,7 +15,7 @@ pub const CRED_TARGET: &str = "Prism/ClickUp";
 const MAX_PAGES: u32 = 10;
 /// Parent names looked up per refresh (the rest show without a name until the next one).
 const MAX_PARENT_LOOKUPS: usize = 20;
-const MAX_LOOKUPS: usize = 20;
+const MAX_LOOKUPS: usize = 40;
 const MSG_BAD_TOKEN: &str = "Token do ClickUp inválido. Atualize nas Configurações.";
 const MSG_RATE_LIMIT: &str = "Limite de requisições do ClickUp atingido. Tente novamente em instantes.";
 pub const MSG_PICK_TEAM: &str = "Escolha o workspace do ClickUp nas Configurações.";
@@ -173,7 +173,7 @@ impl Client {
     }
 
     /// Tasks by custom id (any assignee, closed or done included), for PRs that mention a task
-    /// outside the user's list (SPEC-links L11). At most 20 per call; `None` = not found or failed.
+    /// outside the user's list (SPEC-links L11). At most 40 per call; `None` = not found or failed.
     pub fn lookup(&self, cfg: &ClickUpConfig, keys: &[String]) -> Vec<(String, Option<Task>)> {
         let Ok(team) = self.team(cfg) else { return Vec::new() };
         let query = [("custom_task_ids", "true"), ("team_id", team.as_str())];

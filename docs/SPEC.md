@@ -51,6 +51,7 @@ A lightweight, secure native Windows app **pinned to the taskbar** like any othe
 | R11a | "Prontos": the user's non-draft PRs with ≥1 review by someone else and no unresolved thread (also listed in "Meus"). |
 | R11b | "Prontos": other people's non-draft PRs the user reviewed (`reviewed-by:@me`) with no unresolved thread, by anyone. |
 | R11c | "Prontos": other people's non-draft PRs with review requested from the user (directly or via a team) that someone other than the author already reviewed, with no unresolved thread. They stay in "Revisão" too. Section title: "De outras pessoas". |
+| R11e | For R11a and R11c, "reviewed" also counts a bot's review summary comment (`<!-- pr-review-summary -->`, e.g. Claude's GitHub review, among the last 5 comments) whose `"reviewed_head"` is the PR's current head commit: such bots review through a plain comment and threads, never a formal review. |
 | R11d | Other people's open PRs whose latest review by the user is an approval go to "Prontos" › "De outras pessoas" (open threads and drafts included) and leave "Revisão" and "Apontamentos › Que eu fiz" (and so the Home counts). |
 
 ## Security requirements

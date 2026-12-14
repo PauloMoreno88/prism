@@ -178,10 +178,10 @@ query($mergedMine: String!, $mergedReviewed: String!) {
     nodes { ...Pr }
   }
   mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
+    nodes { ...PrThreads ...BotSummary ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
   }
   review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
+    nodes { ...PrThreads ...BotSummary ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
   }
   reviewed: search(type: ISSUE, first: 50, query: "is:pr is:open reviewed-by:@me -author:@me archived:false") {
     nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
@@ -191,6 +191,10 @@ fragment Pr on PullRequest {
   number title url isDraft createdAt updatedAt headRefName merged
   author { login }
   repository { nameWithOwner }
+}
+fragment BotSummary on PullRequest {
+  headRefOid
+  comments(last: 5) { nodes { author { __typename } body } }
 }
 fragment PrThreads on PullRequest {
   ...Pr
@@ -292,7 +296,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
             let open = count_threads(n, |_| true);
             if open > 0 {
                 threads_on_mine.push(PullRequest { open_threads: open, ..pr.clone() });
-            } else if !pr.is_draft && reviewed_by_other(n, &pr.author) {
+            } else if !pr.is_draft && (reviewed_by_other(n, &pr.author) || bot_reviewed_head(n)) {
                 // R11a: reviewed by someone else and nothing left open.
                 ready_mine.push(pr.clone());
             }
@@ -311,7 +315,8 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
             }
             // R11c: waiting for the viewer's review, but someone else already reviewed it and
             // nothing is left open: only approval and merge remain.
-            if !pr.is_draft && pr.author != viewer && reviewed_by_other(n, &pr.author) && count_threads(n, |_| true) == 0 {
+            let reviewed = reviewed_by_other(n, &pr.author) || bot_reviewed_head(n);
+            if !pr.is_draft && pr.author != viewer && reviewed && count_threads(n, |_| true) == 0 {
                 ready_reviewed.push(pr.clone());
             }
             review_requested.push(pr);
@@ -375,6 +380,24 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         v.sort_by_key(|p| (p.is_draft, std::cmp::Reverse(p.created_at)));
     }
     Ok(s)
+}
+
+/// Whether a bot posted a review summary comment (`<!-- pr-review-summary -->`, e.g. Claude's
+/// GitHub review) for the PR's current head commit: such bots review through a plain comment
+/// plus threads, never a formal review (R11a/R11c).
+fn bot_reviewed_head(pr: &Value) -> bool {
+    let Some(head) = pr.get("headRefOid").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let marker = format!("\"reviewed_head\":\"{head}\"");
+    pr.pointer("/comments/nodes").and_then(Value::as_array).is_some_and(|cs| {
+        cs.iter().any(|c| {
+            let body = c.get("body").and_then(Value::as_str).unwrap_or_default();
+            c.pointer("/author/__typename").and_then(Value::as_str) == Some("Bot")
+                && body.contains("<!-- pr-review-summary -->")
+                && body.contains(&marker)
+        })
+    })
 }
 
 /// Whether `login`'s latest review on the PR is an approval.
@@ -675,6 +698,33 @@ mod tests {
         let s = parse_snapshot(&d).unwrap();
         assert_eq!(nums(&s.ready_reviewed), vec![11]);
         assert_eq!(nums(&s.review_requested), vec![13, 11, 10], "still listed in Revisão");
+    }
+
+    #[test]
+    fn bot_summary_for_current_head_counts_as_review() {
+        let summary = |kind: &str, head: &str| {
+            json!({ "nodes": [ { "author": { "__typename": kind },
+                "body": format!("<!-- pr-review-summary -->\n<!-- pr-review-state: {{\"reviewed_head\":\"{head}\"}} -->\nResumo") } ] })
+        };
+        let mut d = fixture();
+        // Revisão: #11 bot summary for its head -> ready; #10 has an open thread -> not.
+        for i in [0, 1] {
+            d["review"]["nodes"][i]["headRefOid"] = json!("abc");
+            d["review"]["nodes"][i]["comments"] = summary("Bot", "abc");
+        }
+        d["review"]["nodes"][0]["reviewThreads"] = json!({ "nodes": [thread(false, Some("claude"))] });
+        // Mine: #3 (nothing open) summary for an older head -> not ready; #1 by a user -> not.
+        d["mine"]["nodes"][2]["headRefOid"] = json!("new");
+        d["mine"]["nodes"][2]["comments"] = summary("Bot", "old");
+        d["mine"]["nodes"][0]["headRefOid"] = json!("abc");
+        d["mine"]["nodes"][0]["comments"] = summary("User", "abc");
+        let s = parse_snapshot(&d).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.ready_reviewed), vec![11]);
+        assert!(s.ready_mine.is_empty());
+
+        d["mine"]["nodes"][2]["comments"] = summary("Bot", "new");
+        assert_eq!(nums(&parse_snapshot(&d).unwrap().ready_mine), vec![3]);
     }
 
     #[test]

@@ -2886,7 +2886,7 @@ fn task_pills(tasks: &[crate::links::TaskLink]) -> Vec<(String, Color32, Option<
         .iter()
         .take(2)
         .map(|t| {
-            let stage = t.stage.as_deref().unwrap_or("sem etapa");
+            let stage = t.stage.as_deref().map_or("sem etapa", str::trim);
             match t.ahead {
                 true => (format!("{} · {stage} · card adiantado", t.key), ATTENTION, Some(t.url.clone())),
                 false => (format!("{} · {stage}", t.key), MUTED, Some(t.url.clone())),
