@@ -12,7 +12,7 @@ finished yet, in the same flyout and visual language, so one glance covers code 
 ## Scope
 - A `GitHub | ClickUp` switch in the header; each side keeps its own content.
 - ClickUp side: one list of open tasks assigned to the user, grouped by stage.
-- "Not finished" = task not closed **and** its stage field is not the configured "done" stage.
+- "Not finished" = task status not of type closed or done (e.g. *Fechado*, *Feito*) **and** its stage field is not the configured "done" stage.
 - Settings: ClickUp token, workspace, stage field name and done stage.
 - Background refresh of both sides on the existing interval.
 
@@ -64,7 +64,7 @@ finished yet, in the same flyout and visual language, so one glance covers code 
 |---|---|
 | CA1 | Given a token and assigned tasks, when the ClickUp side is opened, then every open assigned task not in the done stage is listed, grouped by stage in option order. |
 | CA2 | Given a task whose stage is the done stage (any letter case), then it is not listed. |
-| CA3 | Given a closed task, then it is not listed, even with no stage field configured. |
+| CA3 | Given a task whose status is closed or done (e.g. *Feito*), then it is not listed, even with no stage field configured. |
 | CA4 | Given a task without the stage value, then it is listed under "Sem etapa", the last group. |
 | CA5 | Given a subtask, then it shows `↳ <parent name>`. |
 | CA6 | Given a due date in the past, then the due pill is red. |

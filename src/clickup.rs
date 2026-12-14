@@ -51,6 +51,25 @@ pub struct Task {
     closed: bool,
 }
 
+#[cfg(test)]
+impl Task {
+    /// A minimal open task for other modules' tests.
+    pub fn for_test(stage: Option<String>, due_at: Option<i64>) -> Self {
+        Task {
+            key: "#t".into(),
+            id: "t".into(),
+            name: "t".into(),
+            url: "https://app.clickup.com/t/t".into(),
+            stage,
+            updated_at: 0,
+            due_at,
+            parent: None,
+            parent_name: None,
+            closed: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tasks {
     /// Not finished, most recently updated first.
@@ -270,12 +289,12 @@ fn parse_task(v: &Value, field: &str) -> Option<Task> {
         due_at: ms_at(v, "/due_date"),
         parent: str_at(v, "/parent"),
         parent_name: None,
-        closed: str_at(v, "/status/type").is_some_and(|t| t == "closed"),
+        closed: str_at(v, "/status/type").is_some_and(|t| t == "closed" || t == "done"),
         id,
     })
 }
 
-/// Parses, drops closed and done-stage tasks (C3/C4), sorts newest update first, and takes
+/// Parses, drops closed/done-status and done-stage tasks (C3/C4), sorts newest update first, and takes
 /// the stage order from the first task carrying the field.
 pub fn build_tasks(raw: &[Value], cfg: &ClickUpConfig) -> Tasks {
     let done = norm(&cfg.done_stage);
@@ -359,7 +378,10 @@ mod tests {
     fn filters_done_stage_and_closed_newest_first() {
         let mut closed = task("c", "40", None);
         closed["status"]["type"] = json!("closed");
+        let mut feito = task("f", "60000", None);
+        feito["status"]["type"] = json!("done");
         let raw = vec![
+            feito,
             task("dev", "10000", Some(json!(0))),
             task("prod", "50", Some(json!("o-prod"))),
             task("none", "30000", None),

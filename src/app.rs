@@ -1,6 +1,7 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
 use crate::clickup::{self, Task};
+use crate::home;
 use crate::config::{Config, Source};
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
@@ -150,6 +151,11 @@ pub struct GhApp {
     error: Option<String>,
     tab: Tab,
 
+    /// System shown; None = the Home (not persisted: every launch opens the Home, H1).
+    view: Option<Source>,
+    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp];
+    /// None restarts it from zero on the next frame.
+    anim: [Option<f64>; 3],
     /// Some = settings screen is shown instead of the list.
     settings: Option<Settings>,
     repos: Option<Vec<RepoInfo>>,
@@ -270,6 +276,8 @@ impl GhApp {
             loading: true,
             error: None,
             tab: Tab::Mine,
+            view: None,
+            anim: [None; 3],
             settings: None,
             repos: None,
             repos_loading: false,
@@ -381,14 +389,14 @@ impl GhApp {
         }
     }
 
-    /// Persists the side shown (C1).
-    fn set_source(&mut self, source: Source) {
-        if self.config.source != source {
-            self.config.source = source;
+    /// Opens a system, or the Home with None (H1, H4).
+    fn set_view(&mut self, view: Option<Source>) {
+        if self.view != view {
+            self.view = view;
+            self.anim = [None; 3];
             self.selecting = false;
-            if let Err(e) = self.config.save() {
-                self.notice = Some((e, self.time + 5.0));
-            }
+            self.picker = None;
+            self.rem_confirm = false;
         }
     }
 
@@ -412,7 +420,7 @@ impl GhApp {
             match a {
                 toast::Action::Open => {
                     self.settings = None;
-                    self.set_source(Source::Reminders);
+                    self.set_view(Some(Source::Reminders));
                     self.toast_open = true;
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -617,6 +625,7 @@ impl GhApp {
             match ev {
                 Event::Loading => self.loading = true,
                 Event::Snapshot(s) => {
+                    self.anim[1] = None;
                     self.check_vanished(&s);
                     self.snapshot = Some(s);
                     self.loading = false;
@@ -637,6 +646,7 @@ impl GhApp {
                 }
                 Event::TasksLoading => self.tasks_loading = true,
                 Event::Tasks(t) => {
+                    self.anim[2] = None;
                     self.tasks = Some(t);
                     self.tasks_loading = false;
                     self.tasks_error = None;
@@ -696,15 +706,23 @@ impl GhApp {
 
     fn header_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
-            ui.add_space(2.0);
-            let counts = [
-                self.snapshot.as_ref().map(|s| s.mine.len() + s.review_requested.len()),
-                self.tasks.as_ref().filter(|_| self.has_token).map(|t| t.items.len()),
-                Some(self.reminders.pending_count()),
-            ];
-            if let Some(src) = source_switch(ui, self.config.source, counts) {
-                self.set_source(src);
+            match self.view {
+                None => {
+                    ui.add(egui::Image::new((self.logo.id(), vec2(18.0, 18.0))));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Prism").font(semibold(15.0)).color(TEXT));
+                }
+                Some(src) => {
+                    let back = ui
+                        .add(egui::Label::new(RichText::new("‹ Início").size(13.0).color(ACCENT)).sense(Sense::click()))
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if back.clicked() {
+                        self.settings = None;
+                        self.set_view(None);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(source_name(src)).font(semibold(15.0)).color(TEXT));
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -718,30 +736,38 @@ impl GhApp {
                         self.open_settings();
                     }
                 }
-                let source = self.config.source;
-                let clickup = source == Source::ClickUp;
-                if source == Source::Reminders {
+                // Home: both fetched systems at once (H2).
+                let (gh, cu) = match self.view {
+                    None => (true, self.has_token),
+                    Some(Source::GitHub) => (true, false),
+                    Some(Source::ClickUp) => (false, true),
+                    Some(Source::Reminders) => (false, false),
+                };
+                if !gh && !cu {
                     // Nothing to fetch.
-                } else if (clickup && self.tasks_loading) || (!clickup && self.loading) {
+                } else if (gh && self.loading) || (cu && self.tasks_loading) {
                     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                     spinner(ui, rect.shrink(7.0), MUTED);
                 } else if icon_button(ui, Icon::Refresh, "Atualizar").clicked() {
-                    if clickup {
-                        self.refresh_tasks();
-                    } else {
+                    if gh {
                         self.refresh();
+                    }
+                    if cu {
+                        self.refresh_tasks();
                     }
                 }
             });
         });
 
-        let source = self.config.source;
+        let source = self.view;
         let (loading, fetched, failed) = match source {
-            Source::ClickUp => (self.tasks_loading, self.tasks.as_ref().map(|t| t.fetched_at), self.tasks_error.is_some()),
+            Some(Source::ClickUp) => (self.tasks_loading, self.tasks.as_ref().map(|t| t.fetched_at), self.tasks_error.is_some()),
             _ => (self.loading, self.snapshot.as_ref().map(|s| s.fetched_at), self.error.is_some()),
         };
         let status = match (loading, fetched) {
-            _ if source == Source::Reminders => match (self.rem_on, self.reminders.next_deadline()) {
+            // Each Home card shows its own update time.
+            _ if source.is_none() => String::new(),
+            _ if source == Some(Source::Reminders) => match (self.rem_on, self.reminders.next_deadline()) {
                 (false, _) => "Lembretes desligados".to_owned(),
                 (true, Some(at)) => format!("Ligado · próximo às {}", hhmm(at)),
                 (true, None) => "Ligado".to_owned(),
@@ -751,20 +777,26 @@ impl GhApp {
             (false, None) if failed => "Falha ao atualizar".to_owned(),
             _ => String::new(),
         };
-        ui.add_space(-4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new(status).size(12.0).color(MUTED));
-            // AI reviews in progress, highlighted like Fluent's "em andamento".
-            let running = self.reviews.values().filter(|r| r.running()).count();
-            if running > 0 {
-                ui.label(RichText::new("·").size(12.0).color(MUTED));
-                let txt = if running == 1 { "1 revisão em andamento".to_owned() } else { format!("{running} revisões em andamento") };
-                ui.label(RichText::new(txt).size(12.0).color(TEAL));
-            }
-        });
+        // AI reviews in progress, highlighted like Fluent's "em andamento".
+        let running = self.reviews.values().filter(|r| r.running()).count();
+        if !status.is_empty() || running > 0 {
+            ui.add_space(-4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if !status.is_empty() {
+                    ui.label(RichText::new(&status).size(12.0).color(MUTED));
+                }
+                if running > 0 {
+                    if !status.is_empty() {
+                        ui.label(RichText::new("·").size(12.0).color(MUTED));
+                    }
+                    let txt = if running == 1 { "1 revisão em andamento".to_owned() } else { format!("{running} revisões em andamento") };
+                    ui.label(RichText::new(txt).size(12.0).color(TEAL));
+                }
+            });
+        }
 
-        if self.settings.is_none() && source == Source::GitHub {
+        if self.settings.is_none() && source == Some(Source::GitHub) {
             ui.add_space(4.0);
             let counts = self.snapshot.as_ref().map(|s| {
                 [s.mine.len(), s.review_requested.len(), s.threads_on_mine.len() + s.threads_started.len()]
@@ -1271,6 +1303,206 @@ impl GhApp {
         }
     }
 
+    /// Home (docs/SPEC-home.md): one dashboard card per system (H4–H10).
+    fn home_ui(&mut self, ui: &mut Ui) {
+        let now = unix_now();
+        let mut go: Option<(Source, Option<Tab>)> = None;
+        let mut settings: Option<Page> = None;
+        let mut open: Option<String> = None;
+        let mut rem_act: Option<RemAction> = None;
+        let (mut retry_gh, mut retry_cu, mut create) = (false, false, false);
+        let pending: Vec<Reminder> = self.reminders.sorted().into_iter().filter(|r| r.pending > 0).cloned().collect();
+        // Entrance animation: each card starts from zero, a little after the one above it.
+        let t = ui.input(|i| i.time);
+        let t0 = self.anim.map(|a| a.unwrap_or(t));
+        self.anim = t0.map(Some);
+        let mut busy = false;
+        let mut ease = |card: usize, delay: f64, secs: f64| -> f32 {
+            let x = (((t - t0[card] - delay) / secs) as f32).clamp(0.0, 1.0);
+            busy |= x < 1.0;
+            egui::emath::easing::cubic_out(x)
+        };
+        // Order on screen sets the stagger (Lembretes first only when pending).
+        let (d_rem, d_gh, d_cu) = if pending.is_empty() { (0.24, 0.0, 0.12) } else { (0.0, 0.12, 0.24) };
+        let next = if self.rem_on {
+            self.reminders.next_deadline().map_or("ligado".to_owned(), |t| format!("próximo às {}", hhmm(t)))
+        } else {
+            "desligado".to_owned()
+        };
+
+        ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(6.0);
+            // Lembretes on top only when something is pending (H7).
+            if !pending.is_empty() {
+                let fade = ease(0, d_rem, 0.35);
+                let rows: Vec<f32> = (0..pending.len()).map(|i| ease(0, d_rem + 0.15 + 0.06 * i as f64, 0.3)).collect();
+                let (hit, ()) = dash_card(ui, "Lembretes", &next, fade, |ui| {
+                    for (r, f) in pending.iter().zip(rows) {
+                        if let Some(a) = faded(ui, f, |ui| pending_row(ui, r)) {
+                            rem_act = Some(a);
+                        }
+                    }
+                });
+                if hit {
+                    go = Some((Source::Reminders, None));
+                }
+            }
+
+            // GitHub (H5, H8, H9).
+            let meta = self.snapshot.as_ref().map_or(String::new(), |s| updated_label(now, s.fetched_at));
+            let fade = ease(1, d_gh, 0.35);
+            let count = ease(1, d_gh + 0.1, 0.7);
+            let rows: Vec<f32> = (0..4).map(|i| ease(1, d_gh + 0.3 + 0.07 * i as f64, 0.3)).collect();
+            let (hit, ()) = dash_card(ui, "GitHub", &meta, fade, |ui| {
+                if self.config.repos.is_empty() {
+                    if setup_line(ui, "Nenhum repositório selecionado", "Configurar") {
+                        settings = Some(Page::Repos);
+                    }
+                    return;
+                }
+                let Some(snap) = &self.snapshot else {
+                    match &self.error {
+                        Some(e) => retry_gh = error_line(ui, e),
+                        None => loading_line(ui),
+                    }
+                    return;
+                };
+                let c = home::gh_counts(snap);
+                let tiles = [
+                    (c.review, "revisar", ACCENT, Tab::Review),
+                    (c.changes, "mudanças", ATTENTION, Tab::Mine),
+                    (c.conflicts, "conflitos", DANGER, Tab::Mine),
+                    (c.threads, "threads", ATTENTION, Tab::Threads),
+                ];
+                if let Some(tab) = tile_row(ui, &tiles, count) {
+                    go = Some((Source::GitHub, Some(tab)));
+                }
+                let urgent = home::urgent_prs(snap, 3);
+                if urgent.is_empty() {
+                    ui.label(RichText::new("Nada esperando por você.").size(12.0).color(MUTED));
+                }
+                for (pr, f) in urgent.into_iter().zip(rows) {
+                    let review = snap.review_requested.iter().any(|p| p.url == pr.url);
+                    let kind = if review { "revisar" } else if pr.conflict { "conflito" } else { "mudanças" };
+                    let at = if review { pr.created_at } else { pr.updated_at };
+                    let meta = format!("{kind} · {} #{} · {}", pr.repo, pr.number, relative_time(now, at));
+                    if faded(ui, f, |ui| mini_row(ui, &meta, &pr.title, TEXT)) {
+                        open = Some(pr.url.clone());
+                    }
+                }
+                if let Some(e) = &self.error {
+                    retry_gh = error_line(ui, e);
+                }
+            });
+            if hit {
+                go = Some((Source::GitHub, None));
+            }
+
+            // ClickUp (H6, H8, H9).
+            let meta = self.tasks.as_ref().filter(|_| self.has_token).map_or(String::new(), |t| updated_label(now, t.fetched_at));
+            let fade = ease(2, d_cu, 0.35);
+            let count = ease(2, d_cu + 0.1, 0.7);
+            let grow = ease(2, d_cu + 0.2, 0.8);
+            let rows: Vec<f32> = (0..4).map(|i| ease(2, d_cu + 0.35 + 0.07 * i as f64, 0.3)).collect();
+            let (hit, ()) = dash_card(ui, "ClickUp", &meta, fade, |ui| {
+                if !self.has_token {
+                    if setup_line(ui, "ClickUp não configurado", "Configurar") {
+                        settings = Some(Page::ClickUp);
+                    }
+                    return;
+                }
+                let Some(tasks) = &self.tasks else {
+                    match &self.tasks_error {
+                        Some(e) if e == clickup::MSG_PICK_TEAM => {
+                            if setup_line(ui, e, "Configurar") {
+                                settings = Some(Page::ClickUp);
+                            }
+                        }
+                        Some(e) => retry_cu = error_line(ui, e),
+                        None => loading_line(ui),
+                    }
+                    return;
+                };
+                let end = home::day_end(now, &hhmm(now));
+                let c = home::due_counts(&tasks.items, now, end);
+                let tiles = [(c.overdue, "atrasadas", DANGER, ()), (c.today, "vence hoje", ATTENTION, ()), (c.week, "na semana", ACCENT, ())];
+                if tile_row(ui, &tiles, count).is_some() {
+                    go = Some((Source::ClickUp, None));
+                }
+                stage_bar(ui, &home::stage_bar(&tasks.items, &tasks.stages), grow);
+                let urgent = home::urgent_tasks(&tasks.items, 3);
+                if urgent.is_empty() {
+                    let txt = if tasks.items.is_empty() { "Nenhuma tarefa pendente." } else { "Nenhuma tarefa com prazo." };
+                    ui.label(RichText::new(txt).size(12.0).color(MUTED));
+                }
+                for (t, f) in urgent.into_iter().zip(rows) {
+                    let due = t.due_at.unwrap_or(now);
+                    let day = platform::local_datetime(due).split(' ').next().unwrap_or_default().to_owned();
+                    let (label, col) = if due < now { ("atrasada", DANGER) } else { ("prazo", TEXT) };
+                    if faded(ui, f, |ui| mini_row(ui, &format!("{} · {label} {day}", t.key), &t.name, col)) {
+                        open = Some(t.url.clone());
+                    }
+                }
+                if let Some(e) = &self.tasks_error {
+                    retry_cu = error_line(ui, e);
+                }
+            });
+            if hit {
+                go = Some((Source::ClickUp, None));
+            }
+
+            // Lembretes with nothing pending: one line at the end (H7, H8).
+            if pending.is_empty() {
+                let fade = ease(0, d_rem, 0.35);
+                let (hit, ()) = dash_card(ui, "Lembretes", "", fade, |ui| {
+                    if self.reminders.items.is_empty() {
+                        create = setup_line(ui, "Nenhum lembrete", "Criar");
+                    } else {
+                        ui.label(RichText::new(format!("Tudo em dia · {next}")).size(12.5).color(MUTED));
+                    }
+                });
+                if hit {
+                    go = Some((Source::Reminders, None));
+                }
+            }
+            ui.add_space(4.0);
+        });
+
+        if busy {
+            ui.ctx().request_repaint();
+        }
+        if let Some(a) = rem_act {
+            self.apply_rem(a);
+        }
+        if let Some(url) = open
+            && let Err(e) = platform::open_url(&url)
+        {
+            self.notice = Some((e, self.time + 5.0));
+        }
+        if retry_gh {
+            self.error = None;
+            self.refresh();
+        }
+        if retry_cu {
+            self.tasks_error = None;
+            self.refresh_tasks();
+        }
+        if let Some(page) = settings {
+            self.open_settings_at(page);
+        }
+        if create {
+            go = Some((Source::Reminders, None));
+            self.rem_form = Some(RemForm { editing: None, action: String::new(), minutes: 60, custom: false, focus: true });
+        }
+        if let Some((src, tab)) = go {
+            if let Some(t) = tab {
+                self.tab = t;
+            }
+            self.set_view(Some(src));
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
+    }
+
     /// Lembretes side (R2, R9, R14–R17): switch and actions bar, inline form, cards.
     fn reminders_ui(&mut self, ui: &mut Ui) {
         let now = unix_now();
@@ -1411,7 +1643,7 @@ impl GhApp {
     /// Dropdown with the configured AIs, under the clicked "Revisar" button.
     fn picker_ui(&mut self, ui: &mut Ui) {
         let Some((url, at)) = self.picker.clone() else { return };
-        if !matches!(self.tab, Tab::Mine | Tab::Review) || self.config.source != Source::GitHub {
+        if !matches!(self.tab, Tab::Mine | Tab::Review) || self.view != Some(Source::GitHub) {
             self.picker = None;
             return;
         }
@@ -1633,6 +1865,7 @@ impl eframe::App for GhApp {
             // From a toast the cursor is on the toast, not on our taskbar button.
             let at = if std::mem::take(&mut self.toast_open) { None } else { platform::cursor_pos() };
             self.reposition(ctx, at);
+            self.anim = [None; 3];
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -1661,6 +1894,8 @@ impl eframe::App for GhApp {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.selecting {
                 self.selecting = false;
+            } else if self.view.is_some() && self.settings.is_none() {
+                self.set_view(None);
             } else {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
@@ -1724,10 +1959,11 @@ impl eframe::App for GhApp {
             // Bottom margin keeps the list clear of the panel's rounded corners.
             egui::CentralPanel::no_frame()
                 .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
-                .show(ui, |ui| match self.config.source {
-                    Source::GitHub => self.list_ui(ui),
-                    Source::ClickUp => self.tasks_ui(ui),
-                    Source::Reminders => self.reminders_ui(ui),
+                .show(ui, |ui| match self.view {
+                    None => self.home_ui(ui),
+                    Some(Source::GitHub) => self.list_ui(ui),
+                    Some(Source::ClickUp) => self.tasks_ui(ui),
+                    Some(Source::Reminders) => self.reminders_ui(ui),
                 });
         }
 
@@ -2032,47 +2268,12 @@ fn ai_settings_ui(ui: &mut Ui, r: &mut review::ReviewConfig) {
     });
 }
 
-/// Segmented `GitHub n | ClickUp m | Lembretes p` switch (C1, R1); returns the side clicked.
-fn source_switch(ui: &mut Ui, current: Source, counts: [Option<usize>; 3]) -> Option<Source> {
-    let p = ui.painter().clone();
-    let segs: Vec<_> = [(Source::GitHub, "GitHub"), (Source::ClickUp, "ClickUp"), (Source::Reminders, "Lembretes")]
-        .into_iter()
-        .zip(counts)
-        .map(|((src, name), n)| {
-            let on = src == current;
-            let name_g = p.layout_no_wrap(name.into(), if on { semibold(13.0) } else { FontId::proportional(13.0) }, TEXT);
-            let n_g = n.map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.5), MUTED));
-            let w = name_g.size().x + n_g.as_ref().map_or(0.0, |g| g.size().x + 5.0) + 16.0;
-            (src, on, name_g, n_g, w)
-        })
-        .collect();
-    let total = segs.iter().map(|s| s.4).sum::<f32>() + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
-    p.rect_filled(rect, 8, CARD);
-    p.rect_stroke(rect, 8, Stroke::new(1.0, BORDER_MUTED), StrokeKind::Inside);
-    let mut x = rect.left() + 2.0;
-    let mut picked = None;
-    for (src, on, name_g, n_g, w) in segs {
-        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 4.0));
-        x += w;
-        let resp = ui.interact(r, ui.scope_id().with(("source", src)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        if on {
-            p.rect_filled(r, 6, ACCENT.gamma_multiply(0.28));
-        } else if resp.hovered() {
-            p.rect_filled(r, 6, CARD_HOVER);
-        }
-        let ty = r.center().y - name_g.size().y / 2.0;
-        let name_w = name_g.size().x;
-        p.galley(pos2(r.left() + 8.0, ty), name_g, if on { TEXT } else { MUTED });
-        if let Some(g) = n_g {
-            let gy = r.center().y - g.size().y / 2.0;
-            p.galley(pos2(r.left() + 8.0 + name_w + 5.0, gy), g, MUTED);
-        }
-        if resp.clicked() && !on {
-            picked = Some(src);
-        }
+fn source_name(s: Source) -> &'static str {
+    match s {
+        Source::GitHub => "GitHub",
+        Source::ClickUp => "ClickUp",
+        Source::Reminders => "Lembretes",
     }
-    picked
 }
 
 /// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.
@@ -2215,6 +2416,178 @@ fn group_by_stage<'a>(items: &'a [Task], stages: &[String], order: &[String]) ->
         (k.is_empty(), dragged, board, lc)
     });
     groups
+}
+
+/// Home card (H4): clickable title row (title, meta, ›) above `add`; returns (title clicked, R).
+/// `fade` (0→1) fades the card in while it slides up into place.
+fn dash_card<R>(ui: &mut Ui, title: &str, meta: &str, fade: f32, add: impl FnOnce(&mut Ui) -> R) -> (bool, R) {
+    let mut hit = false;
+    // Visual only: the layout stays put, so the cards below do not jump.
+    let slide = egui::emath::TSTransform::from_translation(vec2(0.0, 12.0 * (1.0 - fade)));
+    let inner = ui.with_visual_transform(slide, |ui| {
+        ui.multiply_opacity(fade);
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_STROKE))
+            .corner_radius(CARD_R)
+            .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 })
+            .outer_margin(Margin::symmetric(CARD_MX as i8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let row = ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("›").size(16.0).color(MUTED));
+                        if !meta.is_empty() {
+                            ui.label(RichText::new(meta).size(11.5).color(MUTED));
+                        }
+                    });
+                });
+                let resp = ui
+                    .interact(row.response.rect, ui.scope_id().with(("card", title)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("Abrir {title}"));
+                hit = resp.clicked();
+                add(ui)
+            })
+            .inner
+    });
+    (hit, inner.inner)
+}
+
+/// Row of equal number tiles; returns the key of the one clicked.
+/// `progress` (0→1) counts the numbers up from zero.
+fn tile_row<K: Copy>(ui: &mut Ui, tiles: &[(usize, &str, Color32, K)], progress: f32) -> Option<K> {
+    let gap = 6.0;
+    let n = tiles.len() as f32;
+    let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor();
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for &(n, label, hot, key) in tiles {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 54.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let p = ui.painter();
+            p.rect_filled(rect, 6, if resp.hovered() { white(18) } else { white(8) });
+            let color = if n > 0 { hot } else { MUTED };
+            let shown = (n as f32 * progress).round() as usize;
+            p.text(rect.left_top() + vec2(8.0, 5.0), egui::Align2::LEFT_TOP, shown.to_string(), semibold(22.0), color);
+            let g = p.layout_job(elided_job(label.to_owned(), FontId::proportional(11.0), MUTED, w - 10.0, 1));
+            p.galley(pos2(rect.left() + 8.0, rect.bottom() - 6.0 - g.size().y), g, MUTED);
+            if resp.clicked() {
+                picked = Some(key);
+            }
+        }
+    });
+    picked
+}
+
+/// Compact item: muted meta line + one-line title; returns true when clicked.
+fn mini_row(ui: &mut Ui, meta: &str, title: &str, color: Color32) -> bool {
+    let w = ui.available_width();
+    let p = ui.painter().clone();
+    let meta_g = p.layout_job(elided_job(meta.to_owned(), FontId::proportional(11.5), MUTED, w - 12.0, 1));
+    let title_g = p.layout_job(elided_job(title.to_owned(), FontId::proportional(13.0), color, w - 12.0, 1));
+    let h = meta_g.size().y + title_g.size().y + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(title);
+    if resp.hovered() {
+        p.rect_filled(rect, 6, white(10));
+    }
+    let y = rect.top() + 4.0;
+    let mh = meta_g.size().y;
+    p.galley(pos2(rect.left() + 6.0, y), meta_g, MUTED);
+    p.galley(pos2(rect.left() + 6.0, y + mh + 1.0), title_g, color);
+    resp.clicked()
+}
+
+/// Thin bar of tasks per stage (H6); the stage names show on hover.
+/// `grow` (0→1) fills it from the left.
+fn stage_bar(ui: &mut Ui, bar: &[(String, usize)], grow: f32) {
+    let total: usize = bar.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return;
+    }
+    const PALETTE: [Color32; 5] = [ACCENT, TEAL, OPEN, ATTENTION, Color32::from_rgb(0xa3, 0x71, 0xf7)];
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3, white(10));
+    let mut x = rect.left();
+    let mut tip = Vec::new();
+    for (i, (stage, n)) in bar.iter().enumerate() {
+        let w = rect.width() * grow * *n as f32 / total as f32;
+        let col = if stage.is_empty() { MUTED } else { PALETTE[i % PALETTE.len()] };
+        let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height())).shrink2(vec2(0.5, 0.0));
+        if seg.width() > 0.5 {
+            p.rect_filled(seg, 3, col);
+        }
+        x += w;
+        tip.push(format!("{}: {n}", if stage.is_empty() { "Sem etapa" } else { stage }));
+    }
+    resp.on_hover_text(tip.join("\n"));
+}
+
+/// Pending reminder on the Home (H7): `Nx`, action, ✓ Feito, Adiar ▾.
+fn pending_row(ui: &mut Ui, r: &Reminder) -> Option<RemAction> {
+    let mut act = None;
+    ui.horizontal(|ui| {
+        let g = ui.painter().layout_no_wrap(format!("{}x", r.pending), FontId::proportional(11.5), ATTENTION);
+        let (rect, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 4.0), Sense::hover());
+        ui.painter().rect_filled(rect, 10, ATTENTION.gamma_multiply(0.14));
+        ui.painter().galley(rect.min + vec2(7.0, 2.0), g, ATTENTION);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let done = egui::Button::new(RichText::new("✓ Feito").size(12.5).color(Color32::WHITE)).fill(BTN_PRIMARY);
+            if ui.add(done).clicked() {
+                act = Some(RemAction::Check(r.id));
+            }
+            ui.menu_button(RichText::new("Adiar ▾").size(12.5), |ui| {
+                for m in reminders::SNOOZE_MIN {
+                    if ui.button(reminders::interval_label(m)).clicked() {
+                        act = Some(RemAction::Snooze(r.id, m));
+                    }
+                }
+            });
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&r.action).size(13.5).color(TEXT)).truncate());
+            });
+        });
+    });
+    act
+}
+
+/// Runs `add` faded in by `f` (0→1), sliding slightly from the left.
+fn faded<R>(ui: &mut Ui, f: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let shift = egui::emath::TSTransform::from_translation(vec2(-8.0 * (1.0 - f), 0.0));
+    ui.with_visual_transform(shift, |ui| {
+        ui.multiply_opacity(f);
+        add(ui)
+    })
+    .inner
+}
+
+/// "Not configured" line with an action link; returns true when the link is clicked (H8).
+fn setup_line(ui: &mut Ui, text: &str, action: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).size(12.5).color(MUTED));
+        ui.label(RichText::new("·").color(MUTED));
+        link_button(ui, action).clicked()
+    })
+    .inner
+}
+
+fn loading_line(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        spinner(ui, rect, MUTED);
+        ui.label(RichText::new("Carregando…").size(12.0).color(MUTED));
+    });
+}
+
+/// Short error and "Tentar novamente" (H9); returns true when retry is clicked.
+fn error_line(ui: &mut Ui, err: &str) -> bool {
+    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(DANGER)).truncate()).on_hover_text(err);
+    link_button(ui, "Tentar novamente").clicked()
 }
 
 /// `HH:MM` local.

@@ -4,6 +4,7 @@ mod app;
 mod clickup;
 mod config;
 mod github;
+mod home;
 mod model;
 mod platform;
 mod reminders;

@@ -16,14 +16,11 @@ pub struct Config {
     pub review: crate::review::ReviewConfig,
     /// ClickUp side (the token is in the Credential Manager, not here).
     pub clickup: crate::clickup::ClickUpConfig,
-    /// Side shown in the panel, remembered across restarts.
-    pub source: Source,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A system of the panel, opened from the Home (H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
-    #[default]
     GitHub,
     ClickUp,
     Reminders,
@@ -37,7 +34,6 @@ impl Default for Config {
             group_order: Vec::new(),
             review: Default::default(),
             clickup: Default::default(),
-            source: Source::GitHub,
         }
     }
 }

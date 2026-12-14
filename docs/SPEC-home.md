@@ -1,6 +1,6 @@
 # Prism — Home specification
 
-- Status: **draft** (2026-12-13), awaiting approval
+- Status: **approved** (2026-12-13), implemented on branch `feat/home`
 - Date: 2026-12-13
 - Workflow: standard-development v1.1 (lightweight spec; E2E disabled)
 - Code revision: _filled in at implementation_
@@ -64,4 +64,7 @@ dashboard card per system with what matters most at a glance, and becomes the wa
 - E2E: disabled (workflow default).
 
 ## Deviations from the approved draft
-_None yet._
+- H5: the threads tile reads `threads` (not `apontamentos`), which fits the 4-tile row at 380 px; it
+  still opens the Apontamentos tab.
+- H2: on the Home the header has no status line; each card shows its own `Atualizado há …`
+  (the line still appears when AI reviews are running).

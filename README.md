@@ -32,17 +32,29 @@ Agents run unattended, with approvals decided automatically instead of asked: Cl
 
 ### ClickUp tasks (optional)
 
-A **GitHub | ClickUp** switch at the top of the panel shows, on the ClickUp side, the open tasks assigned to you (subtasks included), grouped by stage like a sprint board. A task is hidden when it is closed or when its stage is the one you mark as done.
+The **ClickUp** system shows the open tasks assigned to you (subtasks included), grouped by stage like a sprint board. A task is hidden when its status is closed or done (e.g. *Fechado*, *Feito*) or when its stage is the one you mark as done.
 
 Set it up in **Settings › ClickUp**: paste a personal API token (*ClickUp › Settings › Apps › API Token*), pick the workspace if you have more than one, and type the name of the dropdown custom field that holds the stage and the stage that means "done". The token is kept in the **Windows Credential Manager** (entry `Prism/ClickUp`), never in the config file. Each card shows the task id (the custom id when enabled), its parent for subtasks, and the due date (red when overdue); click it to open the task.
 
 ### Daily reminders
 
-The **Lembretes** side keeps recurring reminders such as *Beber água, every 1h*. Create one with **+ Novo lembrete** (presets 15m–3h or a custom number of minutes). While the **Lembrar** switch is on (it is on every time Prism starts), each reminder fires on a fixed grid counted from the moment it was switched on: a Windows notification pops up and Prism's taskbar button gets a red attention dot (the number of pending reminders shows next to *Lembretes* in the panel).
+The **Lembretes** system keeps recurring reminders such as *Beber água, every 1h*. Create one with **+ Novo lembrete** (presets 15m–3h or a custom number of minutes). While the **Lembrar** switch is on (it is on every time Prism starts), each reminder fires on a fixed grid counted from the moment it was switched on: a Windows notification pops up and Prism's taskbar button gets a red attention dot (the number of pending reminders shows on the Home).
 
 If you skip one, the next interval accumulates it: the card and the notification ask for *Faça 2x: Beber água*. On the card, **✓ Feito** clears everything accumulated, **Adiar** snoozes for 5m, 10m, 30m or 1h, and **Descartar** zeroes it without marking it done (**Descartar tudo** does it for every reminder). The notification has the same **Feito** / **Adiar** buttons; it stays on screen until you act, because Windows only delivers those clicks while it is on screen. Nothing fires while Prism is closed or the switch is off, and intervals missed meanwhile are not counted; what was already pending is kept in `%APPDATA%\Prism\reminders.json` until you clear it.
 
-Click a PR to open it in your browser. Click outside the panel (or press `Esc`) and it tucks back into the taskbar.
+Click a PR to open it in your browser. Click outside the panel and it tucks back into the taskbar; `Esc` goes back to the Home, and on the Home it hides the panel.
+
+### Home
+
+Prism opens on a **Home** with one card per system, so the most important things show at a glance:
+
+| Card | What it shows |
+|---|---|
+| **Lembretes** | On top while something is pending, with **✓ Feito** and **Adiar** right there; otherwise one "tudo em dia · próximo às HH:MM" line at the end |
+| **GitHub** | Tiles for reviews waiting for you (drafts excluded), your PRs with changes requested or conflicts, and open threads; the 3 most urgent PRs |
+| **ClickUp** | Overdue, due today and due this week; a bar of tasks per stage; the 3 tasks due first |
+
+Click a card's title (or a tile) to open that system; `‹ Início` or `Esc` brings you back. A system that is not set up shows a shortcut to its settings.
 
 ## Highlights
 
