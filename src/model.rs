@@ -78,6 +78,8 @@ pub enum Command {
     SetConfig(Box<crate::config::Config>),
     /// Which of these PR urls are merged/closed (to forget their AI reviews).
     CheckClosed(Vec<String>),
+    /// ClickUp tasks by custom id that are not in the user's list (task links, L11).
+    LookupTasks(Vec<String>),
 }
 
 /// Worker -> UI.
@@ -95,6 +97,8 @@ pub enum Event {
     /// Same rules as `Error` (CS1, CS5).
     TasksError(String),
     Teams(Result<Vec<crate::clickup::Team>, String>),
+    /// Answer to `LookupTasks`: (key, task if found).
+    TaskLookup(Vec<(String, Option<crate::clickup::Task>)>),
 }
 
 pub type RepoSet = BTreeSet<String>;

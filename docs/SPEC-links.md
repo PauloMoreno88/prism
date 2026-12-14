@@ -15,7 +15,7 @@ checking both systems by hand.
 - PRs considered: every PR the GitHub side already lists (Meus, Revisão, Apontamentos, Prontos),
   plus PRs **merged in the last 30 days** that the user authored or reviewed.
 - Task card: one pill per linked PR with its state, and an alert when stage and PR disagree.
-- PR card: a pill with the linked task id and its stage.
+- PR card: a pill with the linked task id and its stage, also for tasks outside the user's list (looked up by id).
 - Home: the ClickUp card counts the tasks with an alert.
 - Settings: an optional "merge stage" for the stage check.
 
@@ -23,8 +23,8 @@ checking both systems by hand.
 - Any write action (moving the task, commenting on the PR).
 - Links declared elsewhere (task description, PR body, ClickUp's own GitHub integration).
 - PRs by other people that the user never authored or reviewed.
+- Alerts (L4/L5) for tasks outside the user's list: they only get the PR-side pill.
 - PRs closed without merge (they simply stop counting).
-- Tasks in the done stage, which the ClickUp side already hides (C4).
 
 ## Technical decisions
 | Topic | Decision | Rationale |
@@ -44,10 +44,11 @@ checking both systems by hand.
 | L3 | Task card: below the title, one pill per linked PR `PR #<n> · <state>` (muted; `aprovado` green; `mergeado` accent), at most 2, then `+N`. |
 | L4 | Alert `PR mergeado · mover card` (ATTENTION) on a task whose linked PRs are **all** merged and whose stage is before the merge stage (or any stage when no merge stage is set). |
 | L5 | Alert `PR ainda aberto` (ATTENTION) on a task at or after the merge stage with at least one linked open PR. Only when a merge stage is set. |
-| L6 | Alerts come first among the task pills; the due-date pill (C7) is kept after them. |
+| L6 | Alerts come first among the task pills; the due-date pill (C7) is kept after them. With `PR mergeado · mover card` the PR pills are omitted (they would repeat it). Pills wrap to a new row when they do not fit. |
 | L7 | PR card (GitHub side): one pill `<key> · <stage>` (muted) per linked visible task, at most 2, then `+N`. |
 | L8 | Home ClickUp card (H6) gains a tile `mover` = tasks with an L4 or L5 alert (ATTENTION when > 0); it opens the ClickUp system. |
-| L9 | Settings, ClickUp section: field "Etapa de merge" (optional, free text matched like the done stage: trimmed, case-insensitive). |
+| L9 | Settings, ClickUp section: "Etapa de merge", a dropdown of the board's stages plus "Nenhuma" (free text only while the stages are unknown); a saved value missing from the board shows `(não existe no quadro)`. Matched trimmed, case-insensitive. |
+| L11 | PRs mentioning `<PREFIX>-<digits>` (prefixes taken from the user's own custom ids) for a task not in the user's list: the task is fetched with `GET /task/{id}?custom_task_ids=true&team_id=…` (any assignee, closed and done included; at most 20 per refresh; ids restricted to letters, digits and `-`), cached for the session, re-fetched after each tasks refresh, and shown on the PR card as in L7. |
 | L10 | Without a ClickUp token or without GitHub repos selected, nothing changes on either side. |
 
 ## Security requirements
@@ -66,6 +67,9 @@ checking both systems by hand.
 | CA5 | Given a task with one merged and one open PR before the merge stage, then no L4 alert. |
 | CA6 | Given no merge stage set, then L5 never appears and L4 applies to every visible stage. |
 | CA7 | A PR merged more than 30 days ago is not considered. |
+
+## Deviations from the approved draft
+- L6/L9/L11 added after the first manual test (2026-12-14): repeated pills under the move alert, a typo in the free-text merge stage silently disabling it, and PRs whose task is not assigned to the user showing no pill.
 
 ## Tests
 - Unit (`links.rs`): token matching (boundaries, case, `CU-` prefix, title vs branch), PR state,

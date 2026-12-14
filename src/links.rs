@@ -77,8 +77,15 @@ pub struct Links {
 }
 
 impl Links {
-    /// `stages`: board order of the stage field; `merge_stage`: setting (may be empty).
-    pub fn build(snap: Option<&Snapshot>, tasks: &[Task], stages: &[String], merge_stage: &str) -> Self {
+    /// `stages`: board order of the stage field; `merge_stage`: setting (may be empty);
+    /// `others`: tasks outside the user's list, looked up by key (PR side only, L11).
+    pub fn build<'a>(
+        snap: Option<&Snapshot>,
+        tasks: &[Task],
+        others: impl IntoIterator<Item = &'a Task>,
+        stages: &[String],
+        merge_stage: &str,
+    ) -> Self {
         let Some(snap) = snap else { return Self::default() };
         let mut seen = HashSet::new();
         let mut prs: Vec<&PullRequest> = [
@@ -113,6 +120,14 @@ impl Links {
             let v = linked.iter().map(|p| PrLink { number: p.number, state: PrState::of(p) }).collect();
             links.by_task.insert(t.id.clone(), v);
         }
+        for t in others {
+            for p in prs.iter().filter(|p| mentions(&p.title, &t.key) || mentions(&p.branch, &t.key)) {
+                let v = links.by_pr.entry(p.url.clone()).or_default();
+                if !v.iter().any(|x| x.key.eq_ignore_ascii_case(&t.key)) {
+                    v.push(TaskLink { key: t.key.clone(), stage: t.stage.clone() });
+                }
+            }
+        }
         links
     }
 
@@ -143,6 +158,49 @@ pub fn mentions(hay: &str, needle: &str) -> bool {
     let (hay, needle) = (hay.to_lowercase(), needle.to_lowercase());
     let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     hay.match_indices(&needle).any(|(i, m)| !alnum(hay[..i].chars().next_back()) && !alnum(hay[i + m.len()..].chars().next()))
+}
+
+/// Keys like `AB-123` mentioned by the snapshot's PRs (title or branch) that are not among
+/// `tasks`, for the prefixes the user's own custom ids use (`AB-`). Uppercase, sorted, unique.
+pub fn missing_keys(snap: &Snapshot, tasks: &[Task]) -> Vec<String> {
+    let known: HashSet<String> = tasks.iter().map(|t| t.key.to_uppercase()).collect();
+    let prefixes: HashSet<String> = tasks
+        .iter()
+        .filter_map(|t| t.key.rsplit_once('-'))
+        .filter(|(p, n)| !p.is_empty() && !p.starts_with('#') && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map(|(p, _)| format!("{}-", p.to_uppercase()))
+        .collect();
+    let mut out: Vec<String> = [
+        &snap.mine,
+        &snap.review_requested,
+        &snap.threads_on_mine,
+        &snap.threads_started,
+        &snap.ready_mine,
+        &snap.ready_reviewed,
+        &snap.merged,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|p| [p.title.to_uppercase(), p.branch.to_uppercase()])
+    .flat_map(|text| {
+        let mut found = Vec::new();
+        for pre in &prefixes {
+            for (i, _) in text.match_indices(pre.as_str()) {
+                let digits: String = text[i + pre.len()..].chars().take_while(char::is_ascii_digit).collect();
+                let before = text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+                let after = text[i + pre.len() + digits.len()..].chars().next().is_some_and(char::is_alphanumeric);
+                if !digits.is_empty() && !before && !after {
+                    found.push(format!("{pre}{digits}"));
+                }
+            }
+        }
+        found
+    })
+    .filter(|k| !known.contains(k))
+    .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// L4/L5 for one task and its linked PRs.
@@ -212,13 +270,13 @@ mod tests {
             ..Snapshot::default()
         };
         let tasks = [task("AB-12", Some("Em andamento")), task("AB-123", None)];
-        let l = Links::build(Some(&snap), &tasks, &stages(), "");
+        let l = Links::build(Some(&snap), &tasks, [], &stages(), "");
         let nums = |id: &str| l.prs_of(id).iter().map(|p| (p.number, p.state)).collect::<Vec<_>>();
         assert_eq!(nums("AB-12"), vec![(1, PrState::Open), (3, PrState::Merged)]);
         assert_eq!(nums("AB-123"), vec![(2, PrState::Open)]);
         let t = l.tasks_of("https://github.com/o/r/pull/1");
         assert_eq!(t, [TaskLink { key: "AB-12".into(), stage: Some("Em andamento".into()) }]);
-        assert!(Links::build(None, &tasks, &stages(), "").prs_of("AB-12").is_empty());
+        assert!(Links::build(None, &tasks, [], &stages(), "").prs_of("AB-12").is_empty());
     }
 
     #[test]
@@ -257,10 +315,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_keys_by_known_prefixes() {
+        let snap = Snapshot {
+            mine: vec![
+                pr(1, "feat(docs): x", "feat/AG-4953", false),
+                pr(2, "AG-12 e ag-77", "x", false),
+                pr(3, "bump protobufjs-7.6.6", "dependabot/AG-5x", false),
+                pr(4, "XAG-9", "AG-", false),
+            ],
+            ..Snapshot::default()
+        };
+        let tasks = [task("AG-12", None), task("#abc", None)];
+        assert_eq!(missing_keys(&snap, &tasks), ["AG-4953", "AG-77"]);
+        assert!(missing_keys(&snap, &[task("#abc", None)]).is_empty());
+    }
+
+    #[test]
+    fn others_link_only_on_the_pr_side() {
+        let snap = Snapshot { mine: vec![pr(1, "x", "feat/AG-4953", false)], ..Snapshot::default() };
+        let other = task("AG-4953", Some("Produção"));
+        let l = Links::build(Some(&snap), &[], [&other], &stages(), "");
+        let url = "https://github.com/o/r/pull/1";
+        assert_eq!(l.tasks_of(url), [TaskLink { key: "AG-4953".into(), stage: Some("Produção".into()) }]);
+        assert_eq!(l.alert_count(), 0);
+        assert!(l.prs_of("AG-4953").is_empty());
+    }
+
+    #[test]
     fn alert_count_for_home() {
         let snap = Snapshot { merged: vec![pr(3, "AB-1", "", true)], ..Snapshot::default() };
         let tasks = [task("AB-1", Some("Code review")), task("AB-2", Some("Code review"))];
-        let l = Links::build(Some(&snap), &tasks, &stages(), "Homologação");
+        let l = Links::build(Some(&snap), &tasks, [], &stages(), "Homologação");
         assert_eq!(l.alert_count(), 1);
         assert_eq!(l.alert_of("AB-1"), Some(Alert::MoveCard));
         assert_eq!(l.alert_of("AB-2"), None);

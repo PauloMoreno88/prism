@@ -36,6 +36,10 @@ pub fn spawn(
                             send(Event::Closed(closed));
                         }
                     }
+                    Some(Command::LookupTasks(keys)) => {
+                        let found = clickup_client().map(|c| c.lookup(&config.clickup, &keys)).unwrap_or_default();
+                        send(Event::TaskLookup(found));
+                    }
                     Some(Command::LoadTeams) => match clickup_client() {
                         Some(c) => send(Event::Teams(c.teams())),
                         None => send(Event::Teams(Ok(Vec::new()))),

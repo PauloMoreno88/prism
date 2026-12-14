@@ -1,7 +1,7 @@
 //! UI: flyout panel (GitHub Primer dark look), settings screen and window behavior (R5–R10).
 
 use crate::clickup::{self, Task};
-use crate::links::{Links, PrState as LinkState};
+use crate::links::{Alert, Links, PrState as LinkState};
 use crate::home;
 use crate::config::{Config, Source};
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
@@ -14,7 +14,7 @@ use eframe::egui::{
     FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -169,6 +169,10 @@ pub struct GhApp {
     tasks: Option<clickup::Tasks>,
     /// Task ↔ PR links, rebuilt whenever either side changes (SPEC-links).
     links: Links,
+    /// Tasks outside the user's list mentioned by PRs, by uppercase key (None = not found).
+    others: HashMap<String, Option<Task>>,
+    /// A `LookupTasks` is in flight.
+    lookup_pending: bool,
     tasks_loading: bool,
     tasks_error: Option<String>,
     has_token: bool,
@@ -290,6 +294,8 @@ impl GhApp {
             has_token,
             tasks: None,
             links: Links::default(),
+            others: HashMap::new(),
+            lookup_pending: false,
             // The worker starts by refreshing both sides.
             tasks_loading: has_token,
             tasks_error: None,
@@ -635,7 +641,23 @@ impl GhApp {
     /// Rebuilds the task ↔ PR links from the current snapshot and tasks.
     fn relink(&mut self) {
         let (items, stages) = self.tasks.as_ref().map_or((&[][..], &[][..]), |t| (&t.items[..], &t.stages[..]));
-        self.links = Links::build(self.snapshot.as_ref(), items, stages, &self.config.clickup.merge_stage);
+        let others = self.others.values().flatten();
+        self.links = Links::build(self.snapshot.as_ref(), items, others, stages, &self.config.clickup.merge_stage);
+    }
+
+    /// Asks the worker for tasks that PRs mention but the user's list lacks (L11): the unknown
+    /// ones, or all of them again when `all` (after a tasks refresh, to keep stages current).
+    fn lookup_others(&mut self, all: bool) {
+        let (Some(snap), Some(tasks)) = (&self.snapshot, &self.tasks) else { return };
+        if self.lookup_pending || !self.has_token {
+            return;
+        }
+        let keys: Vec<String> =
+            crate::links::missing_keys(snap, &tasks.items).into_iter().filter(|k| all || !self.others.contains_key(k)).collect();
+        if !keys.is_empty() {
+            self.lookup_pending = true;
+            self.send(Command::LookupTasks(keys));
+        }
     }
 
     fn drain_events(&mut self) {
@@ -649,6 +671,7 @@ impl GhApp {
                     self.loading = false;
                     self.error = None;
                     self.relink();
+                    self.lookup_others(false);
                 }
                 Event::Closed(urls) => {
                     if !urls.is_empty() {
@@ -670,12 +693,20 @@ impl GhApp {
                     self.tasks_loading = false;
                     self.tasks_error = None;
                     self.relink();
+                    self.lookup_others(true);
                 }
                 Event::TasksError(e) => {
                     self.tasks_loading = false;
                     self.tasks_error = Some(e);
                 }
                 Event::Teams(t) => self.teams = Some(t),
+                Event::TaskLookup(found) => {
+                    self.lookup_pending = false;
+                    for (k, t) in found {
+                        self.others.insert(k.to_uppercase(), t);
+                    }
+                    self.relink();
+                }
                 Event::Error(e) => {
                     // A refresh always announces itself with `Loading`; LoadRepos does not.
                     if !self.loading && self.repos_loading {
@@ -1787,7 +1818,10 @@ impl GhApp {
             hline_full(ui, BORDER_MUTED);
             match s.page {
                 Page::Ai => return ai_settings_ui(ui, &mut s.draft.review),
-                Page::ClickUp => return clickup_settings_ui(ui, s, self.has_token, self.teams.as_ref()),
+                Page::ClickUp => {
+                    let stages = self.tasks.as_ref().map_or(&[][..], |t| &t.stages[..]);
+                    return clickup_settings_ui(ui, s, self.has_token, self.teams.as_ref(), stages);
+                }
                 Page::Repos => {}
             }
             Frame::new()
@@ -1992,6 +2026,7 @@ impl eframe::App for GhApp {
                             }
                             self.has_token = has_token;
                             self.config = s.draft.clone();
+                            self.others.clear();
                             self.relink();
                             self.error = None;
                             self.loading = true;
@@ -2327,7 +2362,13 @@ fn source_name(s: Source) -> &'static str {
 }
 
 /// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.
-fn clickup_settings_ui(ui: &mut Ui, s: &mut Settings, has_token: bool, teams: Option<&Result<Vec<clickup::Team>, String>>) {
+fn clickup_settings_ui(
+    ui: &mut Ui,
+    s: &mut Settings,
+    has_token: bool,
+    teams: Option<&Result<Vec<clickup::Team>, String>>,
+    stages: &[String],
+) {
     let field = |ui: &mut Ui, title: &str, hint: &str| {
         ui.add_space(8.0);
         ui.label(RichText::new(title).font(semibold(13.0)).color(TEXT));
@@ -2394,7 +2435,26 @@ fn clickup_settings_ui(ui: &mut Ui, s: &mut Settings, has_token: bool, teams: Op
                 "Etapa de merge",
                 "Opcional. Daqui em diante o PR do card já deve estar mergeado (o id do card no título ou branch liga os dois).",
             );
-            ui.add(egui::TextEdit::singleline(&mut c.merge_stage).desired_width(f32::INFINITY));
+            if stages.is_empty() {
+                // Stages unknown until the tasks load (or no stage field): free text.
+                ui.add(egui::TextEdit::singleline(&mut c.merge_stage).desired_width(f32::INFINITY));
+            } else {
+                let known = stages.iter().find(|x| clickup::norm(x) == clickup::norm(&c.merge_stage));
+                let current = match known {
+                    Some(x) => x.clone(),
+                    None if c.merge_stage.trim().is_empty() => "Nenhuma".to_owned(),
+                    None => format!("{} (não existe no quadro)", c.merge_stage),
+                };
+                egui::ComboBox::from_id_salt("clickup_merge_stage").selected_text(current).width(ui.available_width() - 8.0).show_ui(
+                    ui,
+                    |ui| {
+                        ui.selectable_value(&mut c.merge_stage, String::new(), "Nenhuma");
+                        for x in stages {
+                            ui.selectable_value(&mut c.merge_stage, x.clone(), x);
+                        }
+                    },
+                );
+            }
             ui.add_space(8.0);
         });
     });
@@ -2423,8 +2483,11 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
         if at < now { (format!("atrasada · {day}"), DANGER) } else { (format!("prazo · {day}"), MUTED) }
     });
     // Alert first, then the linked PRs, then the due date (L3, L6).
-    let alert = links.alert_of(&t.id).map(|a| (a.label().to_owned(), ATTENTION));
-    let prs = capped(links.prs_of(&t.id), |l| {
+    let alert = links.alert_of(&t.id);
+    // "mover card" already says every PR is merged: their pills would repeat it.
+    let shown = if alert == Some(Alert::MoveCard) { &[][..] } else { links.prs_of(&t.id) };
+    let alert = alert.map(|a| (a.label().to_owned(), ATTENTION));
+    let prs = capped(shown, |l| {
         let c = match l.state {
             LinkState::Approved => OPEN,
             LinkState::Merged => ACCENT,
