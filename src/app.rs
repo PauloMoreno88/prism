@@ -1055,7 +1055,8 @@ impl GhApp {
                         });
                         let mut extra = if tab == Tab::Mine { status_pills(pr) } else { Vec::new() };
                         extra.extend(rec.map(review_pill));
-                        match pr_row(ui, pr, sec.badge, now, extra, button, check) {
+                        let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
+                        match pr_row(ui, pr, sec.badge, now, extra, button, check, author) {
                             RowAction::Open if sel_mode => {
                                 if pickable {
                                     check_one = Some(pr.url.clone());
@@ -1385,7 +1386,8 @@ impl GhApp {
                     let review = snap.review_requested.iter().any(|p| p.url == pr.url);
                     let kind = if review { "revisar" } else if pr.conflict { "conflito" } else { "mudanças" };
                     let at = if review { pr.created_at } else { pr.updated_at };
-                    let meta = format!("{kind} · {} #{} · {}", pr.repo, pr.number, relative_time(now, at));
+                    let by = if pr.author.eq_ignore_ascii_case(&snap.viewer) { String::new() } else { format!(" · @{}", pr.author) };
+                    let meta = format!("{kind} · {} #{}{by} · {}", pr.repo, pr.number, relative_time(now, at));
                     if faded(ui, f, |ui| mini_row(ui, &meta, &pr.title, TEXT)) {
                         open = Some(pr.url.clone());
                     }
@@ -2734,6 +2736,11 @@ fn status_pills(pr: &PullRequest) -> Vec<(String, Color32)> {
     decision.into_iter().chain(conflict).map(|(t, c)| (t.to_owned(), c)).collect()
 }
 
+/// Card meta line: `repo #n`, plus ` · @author` when `author`.
+fn meta_text(repo: &str, pr: &PullRequest, author: bool) -> String {
+    if author { format!("{repo} #{} · @{}", pr.number, pr.author) } else { format!("{repo} #{}", pr.number) }
+}
+
 enum RowAction {
     None,
     Open,
@@ -2741,8 +2748,9 @@ enum RowAction {
     Review(Rect),
 }
 
-/// One PR item: status dot + `owner/repo #n` + age, then title (max 2 rows), then pills
-/// (open threads, review status, last AI review), and optionally a "Revisar" button.
+/// One PR item: status dot + `repo #n` (+ ` · @author` when `author`) + age, then title (max 2 rows),
+/// then pills (open threads, review status, last AI review), and optionally a "Revisar" button.
+#[allow(clippy::too_many_arguments)]
 fn pr_row(
     ui: &mut Ui,
     pr: &PullRequest,
@@ -2751,6 +2759,7 @@ fn pr_row(
     extra: Vec<(String, Color32)>,
     button: bool,
     check: Option<Check>,
+    author: bool,
 ) -> RowAction {
     let p = ui.painter().clone();
     let width = ui.available_width();
@@ -2763,7 +2772,7 @@ fn pr_row(
     let meta_w = (inner_w - dot_col - time_g.size().x - 8.0).max(20.0);
     // The owner is shown by the group header; keep only the repo name here.
     let repo = pr.repo.split_once('/').map_or(pr.repo.as_str(), |(_, r)| r);
-    let meta_g = p.layout_job(elided_job(format!("{repo} #{}", pr.number), small, MUTED, meta_w, 1));
+    let meta_g = p.layout_job(elided_job(meta_text(repo, pr, author), small, MUTED, meta_w, 1));
     let btn_g = button.then(|| p.layout_no_wrap("Revisar".into(), FontId::proportional(12.0), TEXT));
     let btn_size = btn_g.as_ref().map(|g| g.size() + vec2(18.0, 8.0));
     let title_w = (inner_w - dot_col - btn_size.map_or(0.0, |s| s.x + 10.0)).max(20.0);
