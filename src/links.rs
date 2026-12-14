@@ -46,6 +46,10 @@ pub struct PrLink {
 pub struct TaskLink {
     pub key: String,
     pub stage: Option<String>,
+    /// Opens the task (ClickUp).
+    pub url: String,
+    /// The task is already in a merge stage while this PR is still open (L12).
+    pub ahead: bool,
 }
 
 /// Stage and PR disagree (L4, L5).
@@ -77,14 +81,13 @@ pub struct Links {
 }
 
 impl Links {
-    /// `stages`: board order of the stage field; `merge_stage`: setting (may be empty);
+    /// `merge_stages`: stages where the PR should already be merged (setting, may be empty);
     /// `others`: tasks outside the user's list, looked up by key (PR side only, L11).
     pub fn build<'a>(
         snap: Option<&Snapshot>,
         tasks: &[Task],
         others: impl IntoIterator<Item = &'a Task>,
-        stages: &[String],
-        merge_stage: &str,
+        merge_stages: &[String],
     ) -> Self {
         let Some(snap) = snap else { return Self::default() };
         let mut seen = HashSet::new();
@@ -112,9 +115,9 @@ impl Links {
                 continue;
             }
             for p in &linked {
-                links.by_pr.entry(p.url.clone()).or_default().push(TaskLink { key: t.key.clone(), stage: t.stage.clone() });
+                links.by_pr.entry(p.url.clone()).or_default().push(task_link(t, p, merge_stages));
             }
-            if let Some(a) = alert(t, &linked, stages, merge_stage) {
+            if let Some(a) = alert(t, &linked, merge_stages) {
                 links.alerts.insert(t.id.clone(), a);
             }
             let v = linked.iter().map(|p| PrLink { number: p.number, state: PrState::of(p) }).collect();
@@ -124,7 +127,7 @@ impl Links {
             for p in prs.iter().filter(|p| mentions(&p.title, &t.key) || mentions(&p.branch, &t.key)) {
                 let v = links.by_pr.entry(p.url.clone()).or_default();
                 if !v.iter().any(|x| x.key.eq_ignore_ascii_case(&t.key)) {
-                    v.push(TaskLink { key: t.key.clone(), stage: t.stage.clone() });
+                    v.push(task_link(t, p, merge_stages));
                 }
             }
         }
@@ -204,11 +207,21 @@ pub fn missing_keys(snap: &Snapshot, tasks: &[Task]) -> Vec<String> {
 }
 
 /// L4/L5 for one task and its linked PRs.
-fn alert(t: &Task, prs: &[&PullRequest], stages: &[String], merge_stage: &str) -> Option<Alert> {
-    let pos = |s: &str| stages.iter().position(|x| norm(x) == norm(s));
-    let merge = Some(merge_stage).filter(|s| !s.trim().is_empty()).and_then(pos);
-    let at = t.stage.as_deref().and_then(pos);
-    let past_merge = matches!((at, merge), (Some(a), Some(m)) if a >= m);
+fn in_merge_stage(t: &Task, merge_stages: &[String]) -> bool {
+    t.stage.as_deref().is_some_and(|s| merge_stages.iter().any(|m| norm(m) == norm(s)))
+}
+
+fn task_link(t: &Task, pr: &PullRequest, merge_stages: &[String]) -> TaskLink {
+    TaskLink {
+        key: t.key.clone(),
+        stage: t.stage.clone(),
+        url: t.url.clone(),
+        ahead: !pr.merged && in_merge_stage(t, merge_stages),
+    }
+}
+
+fn alert(t: &Task, prs: &[&PullRequest], merge_stages: &[String]) -> Option<Alert> {
+    let past_merge = in_merge_stage(t, merge_stages);
     if prs.iter().all(|p| p.merged) {
         (!past_merge).then_some(Alert::MoveCard)
     } else {
@@ -245,10 +258,6 @@ mod tests {
         t
     }
 
-    fn stages() -> Vec<String> {
-        ["A fazer", "Em andamento", "Code review", "Homologação"].map(String::from).to_vec()
-    }
-
     #[test]
     fn whole_token_matching() {
         assert!(mentions("feat/AB-12-login", "AB-12"));
@@ -270,13 +279,14 @@ mod tests {
             ..Snapshot::default()
         };
         let tasks = [task("AB-12", Some("Em andamento")), task("AB-123", None)];
-        let l = Links::build(Some(&snap), &tasks, [], &stages(), "");
+        let l = Links::build(Some(&snap), &tasks, [], &[]);
         let nums = |id: &str| l.prs_of(id).iter().map(|p| (p.number, p.state)).collect::<Vec<_>>();
         assert_eq!(nums("AB-12"), vec![(1, PrState::Open), (3, PrState::Merged)]);
         assert_eq!(nums("AB-123"), vec![(2, PrState::Open)]);
         let t = l.tasks_of("https://github.com/o/r/pull/1");
-        assert_eq!(t, [TaskLink { key: "AB-12".into(), stage: Some("Em andamento".into()) }]);
-        assert!(Links::build(None, &tasks, [], &stages(), "").prs_of("AB-12").is_empty());
+        assert_eq!((t.len(), t[0].key.as_str(), t[0].stage.as_deref(), t[0].ahead), (1, "AB-12", Some("Em andamento"), false));
+        assert_eq!(t[0].url, "https://app.clickup.com/t/t");
+        assert!(Links::build(None, &tasks, [], &[]).prs_of("AB-12").is_empty());
     }
 
     #[test]
@@ -292,10 +302,12 @@ mod tests {
     }
 
     #[test]
-    fn alerts_with_merge_stage() {
+    fn alerts_with_merge_stages() {
         let (m, o) = (pr(1, "", "", true), pr(2, "", "", false));
-        let s = stages();
-        let a = |stage: Option<&str>, prs: &[&PullRequest]| alert(&task("K", stage), prs, &s, " homologação ");
+        // Any marked stage counts, whatever the board order.
+        let s = [" homologação ".to_string(), "A fazer".to_string()];
+        let a = |stage: Option<&str>, prs: &[&PullRequest]| alert(&task("K", stage), prs, &s);
+        assert_eq!(a(Some("a fazer"), &[&m]), None);
         assert_eq!(a(Some("Code review"), &[&m]), Some(Alert::MoveCard));
         assert_eq!(a(None, &[&m]), Some(Alert::MoveCard));
         assert_eq!(a(Some("Homologação"), &[&m]), None);
@@ -305,13 +317,20 @@ mod tests {
     }
 
     #[test]
-    fn alerts_without_merge_stage() {
+    fn alerts_without_merge_stages() {
         let (m, o) = (pr(1, "", "", true), pr(2, "", "", false));
-        let s = stages();
-        for merge in ["", "Etapa que não existe"] {
-            assert_eq!(alert(&task("K", Some("Homologação")), &[&m], &s, merge), Some(Alert::MoveCard));
-            assert_eq!(alert(&task("K", Some("Homologação")), &[&o], &s, merge), None); // CA6
+        for merge in [vec![], vec!["Etapa que não existe".to_string()]] {
+            assert_eq!(alert(&task("K", Some("Homologação")), &[&m], &merge), Some(Alert::MoveCard));
+            assert_eq!(alert(&task("K", Some("Homologação")), &[&o], &merge), None); // CA6
         }
+    }
+
+    #[test]
+    fn legacy_single_merge_stage_is_read() {
+        let mut c = crate::clickup::ClickUpConfig { merge_stage: " X ".into(), ..Default::default() };
+        assert_eq!(c.merged_stages(), ["X"]);
+        c.merge_stages = vec!["Y".into()];
+        assert_eq!(c.merged_stages(), ["Y"]);
     }
 
     #[test]
@@ -334,9 +353,11 @@ mod tests {
     fn others_link_only_on_the_pr_side() {
         let snap = Snapshot { mine: vec![pr(1, "x", "feat/AG-4953", false)], ..Snapshot::default() };
         let other = task("AG-4953", Some("Produção"));
-        let l = Links::build(Some(&snap), &[], [&other], &stages(), "");
+        let l = Links::build(Some(&snap), &[], [&other], &["produção".to_string()]);
         let url = "https://github.com/o/r/pull/1";
-        assert_eq!(l.tasks_of(url), [TaskLink { key: "AG-4953".into(), stage: Some("Produção".into()) }]);
+        let t = &l.tasks_of(url)[0];
+        assert_eq!((t.key.as_str(), t.stage.as_deref()), ("AG-4953", Some("Produção")));
+        assert!(t.ahead, "open PR, task already in a merge stage");
         assert_eq!(l.alert_count(), 0);
         assert!(l.prs_of("AG-4953").is_empty());
     }
@@ -345,7 +366,7 @@ mod tests {
     fn alert_count_for_home() {
         let snap = Snapshot { merged: vec![pr(3, "AB-1", "", true)], ..Snapshot::default() };
         let tasks = [task("AB-1", Some("Code review")), task("AB-2", Some("Code review"))];
-        let l = Links::build(Some(&snap), &tasks, [], &stages(), "Homologação");
+        let l = Links::build(Some(&snap), &tasks, [], &["Homologação".to_string()]);
         assert_eq!(l.alert_count(), 1);
         assert_eq!(l.alert_of("AB-1"), Some(Alert::MoveCard));
         assert_eq!(l.alert_of("AB-2"), None);

@@ -30,10 +30,23 @@ pub struct ClickUpConfig {
     pub stage_field: String,
     /// Stage meaning "done": tasks in it are hidden.
     pub done_stage: String,
-    /// Stage from which a task's PR should be merged (task links, L4/L5); empty = not set.
+    /// Stages in which a task's PR should already be merged (task links, L4/L5); empty = not set.
+    pub merge_stages: Vec<String>,
+    /// Legacy single "merge stage and after" setting; read once, then saved as `merge_stages`.
+    #[serde(skip_serializing)]
     pub merge_stage: String,
     /// Stage groups order set by dragging (lowercase names).
     pub stage_order: Vec<String>,
+}
+
+impl ClickUpConfig {
+    /// `merge_stages`, or the legacy single stage while not migrated yet.
+    pub fn merged_stages(&self) -> Vec<String> {
+        if self.merge_stages.is_empty() && !self.merge_stage.trim().is_empty() {
+            return vec![self.merge_stage.trim().to_owned()];
+        }
+        self.merge_stages.clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

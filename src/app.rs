@@ -640,9 +640,9 @@ impl GhApp {
 
     /// Rebuilds the task ↔ PR links from the current snapshot and tasks.
     fn relink(&mut self) {
-        let (items, stages) = self.tasks.as_ref().map_or((&[][..], &[][..]), |t| (&t.items[..], &t.stages[..]));
+        let items = self.tasks.as_ref().map_or(&[][..], |t| &t.items[..]);
         let others = self.others.values().flatten();
-        self.links = Links::build(self.snapshot.as_ref(), items, others, stages, &self.config.clickup.merge_stage);
+        self.links = Links::build(self.snapshot.as_ref(), items, others, &self.config.clickup.merged_stages());
     }
 
     /// Asks the worker for tasks that PRs mention but the user's list lacks (L11): the unknown
@@ -1126,9 +1126,10 @@ impl GhApp {
                         let mut extra = if pills { status_pills(pr) } else { Vec::new() };
                         extra.extend(rec.map(review_pill));
                         let tasks = self.links.tasks_of(&pr.url);
-                        extra.extend(capped(tasks, |t| (format!("{} · {}", t.key, t.stage.as_deref().unwrap_or("sem etapa")), MUTED)));
+                        let cards = task_pills(tasks);
                         let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
-                        match pr_row(ui, pr, sec.badge, now, extra, button, check, author) {
+                        match pr_row(ui, pr, sec.badge, now, extra, cards, button, check, author) {
+                            RowAction::OpenTask(url) => clicked = Some(url),
                             RowAction::Open if sel_mode => {
                                 if pickable {
                                     check_one = Some(pr.url.clone());
@@ -2008,7 +2009,9 @@ impl eframe::App for GhApp {
                     let c = &mut s.draft.clickup;
                     c.stage_field = c.stage_field.trim().to_owned();
                     c.done_stage = c.done_stage.trim().to_owned();
-                    c.merge_stage = c.merge_stage.trim().to_owned();
+                    // Saved as the list from now on (the legacy field is never written).
+                    c.merge_stages = c.merged_stages();
+                    c.merge_stage.clear();
                     let token = s.token.trim().to_owned();
                     let stored = if s.remove_token {
                         platform::delete_secret(clickup::CRED_TARGET);
@@ -2432,28 +2435,32 @@ fn clickup_settings_ui(
             ui.add(egui::TextEdit::singleline(&mut c.done_stage).desired_width(f32::INFINITY));
             field(
                 ui,
-                "Etapa de merge",
-                "Opcional. Daqui em diante o PR do card já deve estar mergeado (o id do card no título ou branch liga os dois).",
+                "Etapas de merge",
+                "Opcional. Marque as etapas em que o PR do card já deve estar mergeado (o id do card no título ou branch liga os dois).",
             );
+            if c.merge_stages.is_empty() && !c.merge_stage.trim().is_empty() {
+                c.merge_stages = c.merged_stages();
+                c.merge_stage.clear();
+            }
             if stages.is_empty() {
-                // Stages unknown until the tasks load (or no stage field): free text.
-                ui.add(egui::TextEdit::singleline(&mut c.merge_stage).desired_width(f32::INFINITY));
-            } else {
-                let known = stages.iter().find(|x| clickup::norm(x) == clickup::norm(&c.merge_stage));
-                let current = match known {
-                    Some(x) => x.clone(),
-                    None if c.merge_stage.trim().is_empty() => "Nenhuma".to_owned(),
-                    None => format!("{} (não existe no quadro)", c.merge_stage),
-                };
-                egui::ComboBox::from_id_salt("clickup_merge_stage").selected_text(current).width(ui.available_width() - 8.0).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut c.merge_stage, String::new(), "Nenhuma");
-                        for x in stages {
-                            ui.selectable_value(&mut c.merge_stage, x.clone(), x);
+                let txt = "As etapas aparecem aqui depois que os cards do ClickUp carregarem.";
+                ui.label(RichText::new(txt).size(12.0).color(MUTED));
+            }
+            // Board stages, then saved ones the board no longer has (so they can be unticked).
+            let missing: Vec<String> =
+                c.merge_stages.iter().filter(|m| !stages.iter().any(|x| clickup::norm(x) == clickup::norm(m))).cloned().collect();
+            let rows = stages.iter().map(|x| (x.clone(), x.clone())).chain(missing.into_iter().map(|m| (m.clone(), format!("{m} (não existe no quadro)"))));
+            for (stage, label) in rows {
+                let pos = c.merge_stages.iter().position(|m| clickup::norm(m) == clickup::norm(&stage));
+                let mut on = pos.is_some();
+                if ui.checkbox(&mut on, label).changed() {
+                    match pos {
+                        Some(i) => {
+                            c.merge_stages.remove(i);
                         }
-                    },
-                );
+                        None => c.merge_stages.push(stage),
+                    }
+                }
             }
             ui.add_space(8.0);
         });
@@ -2495,7 +2502,8 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
         };
         (format!("PR #{} · {}", l.number, l.state.label()), c)
     });
-    let pills = layout_pills(&p, alert.into_iter().chain(prs).chain(due).collect(), inner_w - dot_col);
+    let pills = alert.into_iter().chain(prs).chain(due).map(|(t, c)| (t, c, None)).collect();
+    let pills = layout_pills(&p, pills, inner_w - dot_col);
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
     let pill_h = if pills.is_empty() { 0.0 } else { pills.height() + 7.0 };
@@ -2519,7 +2527,7 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
     p.galley(pos2(left + dot_col, y), title_g, TEXT);
     y += title_h;
     if !pills.is_empty() {
-        pills.paint(&p, pos2(left + dot_col, y + 7.0));
+        pills.paint(&p, pos2(left + dot_col, y + 7.0), None);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked()
 }
@@ -2869,19 +2877,40 @@ fn capped<T>(items: &[T], pill: impl Fn(&T) -> (String, Color32)) -> Vec<(String
     v
 }
 
-/// Card pills laid out left to right, wrapping to a new row when one does not fit.
-struct Pills(Vec<(Arc<egui::Galley>, Color32, Rect)>);
+/// Linked task pills on a PR card (L7, L12, L13): `<key> · <stage>`, orange with
+/// `card adiantado` when the task is in a merge stage while the PR is open; each opens its task.
+fn task_pills(tasks: &[crate::links::TaskLink]) -> Vec<(String, Color32, Option<String>)> {
+    let mut v: Vec<_> = tasks
+        .iter()
+        .take(2)
+        .map(|t| {
+            let stage = t.stage.as_deref().unwrap_or("sem etapa");
+            match t.ahead {
+                true => (format!("{} · {stage} · card adiantado", t.key), ATTENTION, Some(t.url.clone())),
+                false => (format!("{} · {stage}", t.key), MUTED, Some(t.url.clone())),
+            }
+        })
+        .collect();
+    if tasks.len() > 2 {
+        v.push((format!("+{}", tasks.len() - 2), MUTED, None));
+    }
+    v
+}
 
-fn layout_pills(p: &egui::Painter, pills: Vec<(String, Color32)>, max_w: f32) -> Pills {
+/// Card pills laid out left to right, wrapping to a new row when one does not fit.
+/// Each pill may carry a url (clickable task pills on PR cards).
+struct Pills(Vec<(Arc<egui::Galley>, Color32, Rect, Option<String>)>);
+
+fn layout_pills(p: &egui::Painter, pills: Vec<(String, Color32, Option<String>)>, max_w: f32) -> Pills {
     let (gap, mut x, mut y) = (6.0, 0.0f32, 0.0f32);
     let mut out = Vec::new();
-    for (text, c) in pills {
+    for (text, c, url) in pills {
         let g = p.layout_no_wrap(text, FontId::proportional(11.5), c);
         let size = g.size() + vec2(14.0, 4.0);
         if x > 0.0 && x + size.x > max_w {
             (x, y) = (0.0, y + size.y + 5.0);
         }
-        out.push((g, c, Rect::from_min_size(pos2(x, y), size)));
+        out.push((g, c, Rect::from_min_size(pos2(x, y), size), url));
         x += size.x + gap;
     }
     Pills(out)
@@ -2893,14 +2922,25 @@ impl Pills {
     }
 
     fn height(&self) -> f32 {
-        self.0.iter().map(|(_, _, r)| r.bottom()).fold(0.0, f32::max)
+        self.0.iter().map(|(_, _, r, _)| r.bottom()).fold(0.0, f32::max)
     }
 
-    fn paint(self, p: &egui::Painter, at: Pos2) {
-        for (g, c, r) in self.0 {
+    /// Screen rects and urls of the clickable pills, once painted at `at`.
+    fn links(&self, at: Pos2) -> Vec<(Rect, String)> {
+        self.0.iter().filter_map(|(_, _, r, u)| Some((r.translate(at.to_vec2()), u.clone()?))).collect()
+    }
+
+    /// Clickable pills get a thin outline, and a stronger fill and outline under `hover`.
+    fn paint(self, p: &egui::Painter, at: Pos2, hover: Option<Pos2>) {
+        for (g, c, r, url) in self.0 {
             let pill = r.translate(at.to_vec2());
-            p.rect_filled(pill, 10, c.gamma_multiply(0.14));
-            p.galley(pill.min + vec2(7.0, 2.0), g, c);
+            let on = url.is_some() && hover.is_some_and(|h| pill.contains(h));
+            p.rect_filled(pill, 10, c.gamma_multiply(if on { 0.3 } else { 0.14 }));
+            if url.is_some() {
+                let edge = if on { c } else { c.gamma_multiply(0.35) };
+                p.rect_stroke(pill, 10, Stroke::new(1.0, edge), StrokeKind::Inside);
+            }
+            p.galley(pill.min + vec2(7.0, 2.0), g, if on { TEXT } else { c });
         }
     }
 }
@@ -2913,6 +2953,8 @@ fn meta_text(repo: &str, pr: &PullRequest, author: bool) -> String {
 enum RowAction {
     None,
     Open,
+    /// A linked task pill was clicked: its ClickUp url.
+    OpenTask(String),
     /// "Revisar" clicked; the button's rect (to anchor the AI picker).
     Review(Rect),
 }
@@ -2926,6 +2968,7 @@ fn pr_row(
     badge: Option<Color32>,
     now: i64,
     extra: Vec<(String, Color32)>,
+    cards: Vec<(String, Color32, Option<String>)>,
     button: bool,
     check: Option<Check>,
     author: bool,
@@ -2951,6 +2994,8 @@ fn pr_row(
         .map(|c| (threads_label(pr.open_threads), c))
         .into_iter()
         .chain(extra)
+        .map(|(t, c)| (t, c, None))
+        .chain(cards)
         .collect();
     let pills = layout_pills(&p, pills, inner_w - dot_col);
 
@@ -2968,10 +3013,18 @@ fn pr_row(
         let r = Rect::from_min_size(pos2(card.right() - pad - s.x, card.top() + pad_y + meta_h + 3.0), s);
         (r, ui.interact(r, resp.id.with("review"), Sense::click()))
     });
+    // Task pills open the card (L13); also registered after the card.
+    let pills_at = pos2(left + dot_col, card.top() + pad_y + meta_h + 3.0 + title_h + 7.0);
+    let task_hits: Vec<(egui::Response, String)> = pills
+        .links(pills_at)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (r, url))| (ui.interact(r, resp.id.with(("task", i)), Sense::click()), url))
+        .collect();
     if !ui.is_rect_visible(rect) {
         return RowAction::None;
     }
-    let hot = resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered());
+    let hot = resp.hovered() || btn.as_ref().is_some_and(|(_, b)| b.hovered()) || task_hits.iter().any(|(h, _)| h.hovered());
     let selected = check == Some(Check::On);
     p.rect_filled(card, CARD_R, if hot { CARD_HOVER } else { CARD });
     let edge = if selected { ACCENT.gamma_multiply(0.7) } else { CARD_STROKE };
@@ -2999,7 +3052,13 @@ fn pr_row(
     y += title_h;
 
     if !pills.is_empty() {
-        pills.paint(&p, pos2(left + dot_col, y + 7.0));
+        let hover = task_hits.iter().find(|(h, _)| h.hovered()).and_then(|(h, _)| h.hover_pos());
+        pills.paint(&p, pos2(left + dot_col, y + 7.0), hover);
+    }
+    for (h, url) in task_hits {
+        if h.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Abrir card no ClickUp").clicked() {
+            return RowAction::OpenTask(url);
+        }
     }
 
     if let Some((r, b)) = btn
