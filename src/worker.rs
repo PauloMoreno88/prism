@@ -22,6 +22,8 @@ pub fn spawn(
             };
             // ClickUp parent task names (id -> name), kept for the session.
             let mut parents: HashMap<String, String> = HashMap::new();
+            // ClickUp list id -> folder id, to find the sprint folders (SPEC-team).
+            let mut folders: HashMap<String, String> = HashMap::new();
             // None = periodic refresh of both sides (also the first one).
             let mut cmd: Option<Command> = None;
             loop {
@@ -36,6 +38,12 @@ pub fn spawn(
                             send(Event::Closed(closed));
                         }
                     }
+                    // Best effort: the popup keeps the data it already has on failure.
+                    Some(Command::PrDetails(urls)) => {
+                        if let Ok(prs) = client().and_then(|c| c.pr_details(&urls)) {
+                            send(Event::PrDetails(prs));
+                        }
+                    }
                     Some(Command::LookupTasks(keys)) => {
                         let found = clickup_client().map(|c| c.lookup(&config.clickup, &keys)).unwrap_or_default();
                         send(Event::TaskLookup(found));
@@ -47,13 +55,13 @@ pub fn spawn(
                     Some(Command::SetConfig(c)) => {
                         config = *c;
                         refresh_github(&config, &send);
-                        refresh_tasks(&config, &mut parents, &send);
+                        refresh_tasks(&config, &mut parents, &mut folders, &send);
                     }
                     Some(Command::Refresh) => refresh_github(&config, &send),
-                    Some(Command::RefreshTasks) => refresh_tasks(&config, &mut parents, &send),
+                    Some(Command::RefreshTasks) => refresh_tasks(&config, &mut parents, &mut folders, &send),
                     None => {
                         refresh_github(&config, &send);
-                        refresh_tasks(&config, &mut parents, &send);
+                        refresh_tasks(&config, &mut parents, &mut folders, &send);
                     }
                 }
                 match rx.recv_timeout(config.refresh_interval()) {
@@ -68,18 +76,40 @@ pub fn spawn(
 
 fn refresh_github(config: &Config, send: &impl Fn(Event)) {
     send(Event::Loading);
-    match client().and_then(|c| c.fetch_snapshot()) {
+    let c = match client() {
+        Ok(c) => c,
+        Err(e) => return send(Event::Error(e)),
+    };
+    match c.fetch_snapshot() {
         Ok(s) => send(Event::Snapshot(github::filter_snapshot(s, &config.repos))),
-        Err(e) => send(Event::Error(e)),
+        Err(e) => return send(Event::Error(e)),
+    }
+    // After the tabs (several seconds of paging); best effort (SPEC-team T5).
+    let mut owners: Vec<String> = config.repos.iter().filter_map(|r| r.split_once('/').map(|(o, _)| o.to_owned())).collect();
+    owners.dedup();
+    if let Ok((open, merged)) = c.fetch_team_prs(&owners) {
+        let keep = |v: Vec<crate::model::PullRequest>| v.into_iter().filter(|p| config.repos.contains(&p.repo)).collect();
+        send(Event::TeamPrs(keep(open), keep(merged)));
     }
 }
 
 /// Without a token nothing is requested (CA8).
-fn refresh_tasks(config: &Config, parents: &mut HashMap<String, String>, send: &impl Fn(Event)) {
+fn refresh_tasks(
+    config: &Config,
+    parents: &mut HashMap<String, String>,
+    folders: &mut HashMap<String, String>,
+    send: &impl Fn(Event),
+) {
     let Some(c) = clickup_client() else { return };
     send(Event::TasksLoading);
     match c.fetch(&config.clickup, parents) {
-        Ok(t) => send(Event::Tasks(t)),
+        Ok(t) => {
+            let locations = t.locations.clone();
+            send(Event::Tasks(t));
+            // The current sprint comes after the user's own tasks, which never wait for it.
+            let now_ms = github::now_unix() * 1000;
+            send(Event::Sprint(c.fetch_sprint(&config.clickup, &locations, folders, now_ms)));
+        }
         Err(e) => send(Event::TasksError(e)),
     }
 }

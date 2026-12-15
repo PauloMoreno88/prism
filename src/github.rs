@@ -14,6 +14,8 @@ const MSG_RATE_LIMIT: &str = "Limite de requisições do GitHub atingido. Tente 
 const MAX_REPO_PAGES: usize = 20;
 /// How far back merged PRs are fetched for task links.
 const MERGED_DAYS: i64 = 30;
+/// Pages of 100 per team PR search (GitHub search stops at 1000 results).
+const TEAM_PAGES: usize = 10;
 
 /// Runs `gh auth token` (no console window); falls back to env GITHUB_TOKEN.
 pub fn get_token() -> Result<String, String> {
@@ -67,6 +69,54 @@ impl Client {
         let mut s = parse_snapshot(&data)?;
         s.fetched_at = now_unix();
         Ok(s)
+    }
+
+    /// Full card data of these PRs (at most 20), for the PR popup on task cards (L17): review
+    /// decision, conflict and every unresolved thread, whoever the author.
+    pub fn pr_details(&self, urls: &[String]) -> Result<Vec<PullRequest>, String> {
+        let urls = &urls[..urls.len().min(20)];
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let defs: Vec<String> = (0..urls.len()).map(|i| format!("$u{i}: URI!")).collect();
+        let fields: Vec<String> = (0..urls.len()).map(|i| format!("r{i}: resource(url: $u{i}) {{ ...Full }}")).collect();
+        let query = format!(
+            "query({}) {{ {} }} {DETAILS_FRAGMENT}",
+            defs.join(", "),
+            fields.join(" ")
+        );
+        let vars: serde_json::Map<String, Value> = urls.iter().enumerate().map(|(i, u)| (format!("u{i}"), json!(u))).collect();
+        let data = self.graphql(&query, Value::Object(vars))?;
+        Ok(parse_details(&data, urls.len()))
+    }
+
+    /// The team's PRs in `owners` (users or orgs) for task links (SPEC-team T5): open ones and
+    /// those merged in the last `MERGED_DAYS`, any author, at most 1000 each.
+    pub fn fetch_team_prs(&self, owners: &[String]) -> Result<(Vec<PullRequest>, Vec<PullRequest>), String> {
+        if owners.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let scope: Vec<String> = owners.iter().map(|o| format!("user:{o}")).collect();
+        let scope = scope.join(" ");
+        let since = iso_date(now_unix() - MERGED_DAYS * 86_400);
+        let open = self.search_all(&format!("is:pr is:open archived:false {scope} sort:updated-desc"))?;
+        let merged = self.search_all(&format!("is:pr is:merged merged:>={since} {scope} sort:updated-desc"))?;
+        Ok((open, merged))
+    }
+
+    fn search_all(&self, q: &str) -> Result<Vec<PullRequest>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..TEAM_PAGES {
+            let data = self.graphql(TEAM_QUERY, json!({ "q": q, "cursor": cursor }))?;
+            let (mut page, next) = parse_search_page(&data);
+            out.append(&mut page);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// Repos the user can access (owner, collaborator, org member), sorted.
@@ -159,6 +209,7 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
         ready_mine: keep(s.ready_mine),
         ready_reviewed: keep(s.ready_reviewed),
         merged: keep(s.merged),
+        team_open: keep(s.team_open),
         fetched_at: s.fetched_at,
         viewer: s.viewer,
     }
@@ -201,6 +252,32 @@ fragment PrThreads on PullRequest {
   reviewThreads(first: 100) {
     nodes { isResolved comments(first: 1) { nodes { author { login } } } }
   }
+}
+"#;
+
+/// Fields of a PR popup card (L17).
+const DETAILS_FRAGMENT: &str = r#"
+fragment Full on PullRequest {
+  number title url isDraft createdAt updatedAt headRefName merged reviewDecision mergeable
+  author { login }
+  repository { nameWithOwner }
+  reviewThreads(first: 100) { nodes { isResolved } }
+}
+"#;
+
+/// One page of a PR search for the team's PRs (SPEC-team T5): light fields only
+/// (`reviewDecision` alone makes a page ~6x slower).
+const TEAM_QUERY: &str = r#"
+query($q: String!, $cursor: String) {
+  search(type: ISSUE, first: 100, after: $cursor, query: $q) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ...Pr }
+  }
+}
+fragment Pr on PullRequest {
+  number title url isDraft createdAt updatedAt headRefName merged
+  author { login }
+  repository { nameWithOwner }
 }
 "#;
 
@@ -365,6 +442,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         ready_mine,
         ready_reviewed,
         merged,
+        team_open: Vec::new(),
         fetched_at: 0,
         viewer: viewer.to_string(),
     };
@@ -456,6 +534,26 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
         branch: s("/headRefName").unwrap_or_default().to_string(),
         merged: n.get("merged").and_then(Value::as_bool).unwrap_or(false),
     })
+}
+
+/// Parses a `pr_details` answer (`r0`, `r1`…): each PR with all its unresolved threads counted.
+fn parse_details(data: &Value, n: usize) -> Vec<PullRequest> {
+    (0..n)
+        .filter_map(|i| {
+            let node = data.get(format!("r{i}"))?;
+            let pr = parse_pr(node)?;
+            Some(PullRequest { open_threads: count_threads(node, |_| true), ..pr })
+        })
+        .collect()
+}
+
+/// Parses one TEAM_QUERY page: (PRs, next cursor if more pages).
+fn parse_search_page(data: &Value) -> (Vec<PullRequest>, Option<String>) {
+    let prs = data.pointer("/search/nodes").and_then(Value::as_array).into_iter().flatten().filter_map(parse_pr).collect();
+    let next = (data.pointer("/search/pageInfo/hasNextPage").and_then(Value::as_bool) == Some(true))
+        .then(|| data.pointer("/search/pageInfo/endCursor").and_then(Value::as_str).map(str::to_owned))
+        .flatten();
+    (prs, next)
 }
 
 /// Parses the `data` object of REPOS_QUERY: (repos, next cursor if more pages).
@@ -767,6 +865,28 @@ mod tests {
         assert_eq!(filter_snapshot(s, &repos).merged.len(), 1);
         // Older responses without the merged sections still parse.
         assert!(parse_snapshot(&fixture()).unwrap().merged.is_empty());
+    }
+
+    #[test]
+    fn team_search_page_parsed_with_cursor() {
+        let mut p = pr("org/c", 40, "ann", "2024-05-01T00:00:00Z", vec![]);
+        p["headRefName"] = json!("reg-1");
+        let data = json!({ "search": { "pageInfo": { "hasNextPage": true, "endCursor": "c1" }, "nodes": [p, {}] } });
+        let (prs, next) = parse_search_page(&data);
+        assert_eq!((prs.len(), prs[0].branch.as_str(), next.as_deref()), (1, "reg-1", Some("c1")));
+        let last = json!({ "search": { "pageInfo": { "hasNextPage": false, "endCursor": "c2" }, "nodes": [] } });
+        assert_eq!(parse_search_page(&last).1, None);
+    }
+
+    #[test]
+    fn pr_details_count_every_open_thread() {
+        let mut a = pr("org/c", 50, "ann", "2024-05-01T00:00:00Z", vec![thread(false, Some("bob")), thread(false, None), thread(true, None)]);
+        a["reviewDecision"] = json!("CHANGES_REQUESTED");
+        a["mergeable"] = json!("CONFLICTING");
+        let data = json!({ "r0": a, "r1": null });
+        let v = parse_details(&data, 2);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].open_threads, v[0].decision, v[0].conflict), (2, Decision::ChangesRequested, true));
     }
 
     #[test]

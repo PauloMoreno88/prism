@@ -52,8 +52,11 @@ pub struct Snapshot {
     /// or whose review is requested from the user and someone else already reviewed; R11d: any
     /// PR the user approved (removed from `review_requested` and `threads_started`).
     pub ready_reviewed: Vec<PullRequest>,
-    /// PRs merged in the last 30 days that the user authored or reviewed (task links only).
+    /// PRs merged in the last 30 days that the user authored or reviewed, plus the team's
+    /// (SPEC-team T5); task links only.
     pub merged: Vec<PullRequest>,
+    /// Open PRs of anyone in the selected repos' owners (SPEC-team T5); task links only.
+    pub team_open: Vec<PullRequest>,
     /// Unix seconds when fetched.
     pub fetched_at: i64,
     /// Login of the authenticated user (repos owned by it are grouped as "mine").
@@ -82,6 +85,8 @@ pub enum Command {
     CheckClosed(Vec<String>),
     /// ClickUp tasks by custom id that are not in the user's list (task links, L11).
     LookupTasks(Vec<String>),
+    /// Full data of the PRs shown in a PR popup (SPEC-links L17).
+    PrDetails(Vec<String>),
 }
 
 /// Worker -> UI.
@@ -99,6 +104,12 @@ pub enum Event {
     /// Same rules as `Error` (CS1, CS5).
     TasksError(String),
     Teams(Result<Vec<crate::clickup::Team>, String>),
+    /// The team's PRs (SPEC-team T5): (open, merged in the last 30 days), filtered by repo.
+    TeamPrs(Vec<PullRequest>, Vec<PullRequest>),
+    /// Current sprint cards (SPEC-team); errors never touch the user's own tasks (T8).
+    Sprint(Result<crate::clickup::Sprint, String>),
+    /// Answer to `PrDetails`.
+    PrDetails(Vec<PullRequest>),
     /// Answer to `LookupTasks`: (key, task if found).
     TaskLookup(Vec<(String, Option<crate::clickup::Task>)>),
 }

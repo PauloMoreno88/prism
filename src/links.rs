@@ -39,6 +39,10 @@ impl PrState {
 pub struct PrLink {
     pub number: u64,
     pub state: PrState,
+    /// Opens the PR (L14).
+    pub url: String,
+    /// The PR itself, for the PR popup on task cards (L15).
+    pub pr: PullRequest,
 }
 
 /// A task as seen from a PR card.
@@ -50,6 +54,8 @@ pub struct TaskLink {
     pub url: String,
     /// The task is already in a merge stage while this PR is still open (L12).
     pub ahead: bool,
+    /// The task itself, for the card popup on PR cards (L18).
+    pub task: Task,
 }
 
 /// Stage and PR disagree (L4, L5).
@@ -98,6 +104,7 @@ impl Links {
             &snap.threads_started,
             &snap.ready_mine,
             &snap.ready_reviewed,
+            &snap.team_open,
             &snap.merged,
         ]
         .into_iter()
@@ -120,7 +127,10 @@ impl Links {
             if let Some(a) = alert(t, &linked, merge_stages) {
                 links.alerts.insert(t.id.clone(), a);
             }
-            let v = linked.iter().map(|p| PrLink { number: p.number, state: PrState::of(p) }).collect();
+            let v = linked
+                .iter()
+                .map(|p| PrLink { number: p.number, state: PrState::of(p), url: p.url.clone(), pr: (*p).clone() })
+                .collect();
             links.by_task.insert(t.id.clone(), v);
         }
         for t in others {
@@ -219,6 +229,7 @@ fn task_link(t: &Task, pr: &PullRequest, merge_stages: &[String]) -> TaskLink {
         stage: t.stage.clone(),
         url: t.url.clone(),
         ahead: !pr.merged && in_merge_stage(t, merge_stages),
+        task: t.clone(),
     }
 }
 

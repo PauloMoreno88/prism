@@ -169,6 +169,18 @@ pub struct GhApp {
     tasks: Option<clickup::Tasks>,
     /// Task ↔ PR links, rebuilt whenever either side changes (SPEC-links).
     links: Links,
+    /// Current sprint cards, anyone's (SPEC-team); None until the first answer.
+    sprint: Option<Result<clickup::Sprint, String>>,
+    /// The team's PRs (open, merged), kept across GitHub refreshes (SPEC-team T5).
+    team_prs: Option<(Vec<PullRequest>, Vec<PullRequest>)>,
+    /// PR popup over a task card (L15): (task id, the button's rect).
+    pr_popup: Option<(String, Rect)>,
+    /// Card popup over a PR card (L18): (PR url, the button's rect).
+    card_popup: Option<(String, Rect)>,
+    /// Full PR data fetched for the popup (L17), by url.
+    pr_details: HashMap<String, PullRequest>,
+    /// ClickUp tab: None = "Meus", Some(person) = that person's sprint cards (T1).
+    cu_tab: Option<String>,
     /// Tasks outside the user's list mentioned by PRs, by uppercase key (None = not found).
     others: HashMap<String, Option<Task>>,
     /// A `LookupTasks` is in flight.
@@ -294,6 +306,12 @@ impl GhApp {
             has_token,
             tasks: None,
             links: Links::default(),
+            sprint: None,
+            team_prs: None,
+            pr_popup: None,
+            pr_details: HashMap::new(),
+            card_popup: None,
+            cu_tab: None,
             others: HashMap::new(),
             lookup_pending: false,
             // The worker starts by refreshing both sides.
@@ -640,9 +658,23 @@ impl GhApp {
 
     /// Rebuilds the task ↔ PR links from the current snapshot and tasks.
     fn relink(&mut self) {
-        let items = self.tasks.as_ref().map_or(&[][..], |t| &t.items[..]);
+        // The user's tasks, then the sprint's not already among them (each card once, T6).
+        let mut items: Vec<Task> = self.tasks.as_ref().map_or_else(Vec::new, |t| t.items.clone());
+        if let Some(Ok(sp)) = &self.sprint {
+            let mine: HashSet<String> = items.iter().map(|t| t.id.clone()).collect();
+            items.extend(sp.items.iter().filter(|t| !mine.contains(&t.id)).cloned());
+        }
+        // The snapshot plus the team's PRs, which arrive on their own (links only).
+        let snap = self.snapshot.clone().map(|mut s| {
+            if let Some((open, merged)) = &self.team_prs {
+                s.team_open = open.clone();
+                let known: HashSet<String> = s.merged.iter().map(|p| p.url.clone()).collect();
+                s.merged.extend(merged.iter().filter(|p| !known.contains(&p.url)).cloned());
+            }
+            s
+        });
         let others = self.others.values().flatten();
-        self.links = Links::build(self.snapshot.as_ref(), items, others, &self.config.clickup.merged_stages());
+        self.links = Links::build(snap.as_ref(), &items, others, &self.config.clickup.merged_stages());
     }
 
     /// Asks the worker for tasks that PRs mention but the user's list lacks (L11): the unknown
@@ -702,6 +734,19 @@ impl GhApp {
                     self.tasks_error = Some(e);
                 }
                 Event::Teams(t) => self.teams = Some(t),
+                Event::PrDetails(prs) => {
+                    for p in prs {
+                        self.pr_details.insert(p.url.clone(), p);
+                    }
+                }
+                Event::TeamPrs(open, merged) => {
+                    self.team_prs = Some((open, merged));
+                    self.relink();
+                }
+                Event::Sprint(sp) => {
+                    self.sprint = Some(sp);
+                    self.relink();
+                }
                 Event::TaskLookup(found) => {
                     self.lookup_pending = false;
                     for (k, t) in found {
@@ -874,8 +919,42 @@ impl GhApp {
                     }
                 }
             });
+        } else if self.settings.is_none() && source == Some(Source::ClickUp) && self.has_token && self.sprint.is_some() {
+            self.clickup_tabs_ui(ui);
         } else {
             ui.add_space(8.0);
+        }
+    }
+
+    /// ClickUp tabs (SPEC-team T1, T7): `Meus` plus one per person of the current sprint,
+    /// scrolling sideways when they do not fit.
+    fn clickup_tabs_ui(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        let mine = self.tasks.as_ref().map(|t| t.items.len());
+        let (people, err) = match &self.sprint {
+            Some(Ok(sp)) => (sp.people(), None),
+            Some(Err(e)) => (Vec::new(), Some(e.clone())),
+            None => (Vec::new(), None),
+        };
+        let mut pick: Option<Option<String>> = None;
+        ScrollArea::horizontal().id_salt("clickup_tabs").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                if tab_button(ui, "Meus", mine, self.cu_tab.is_none()).clicked() {
+                    pick = Some(None);
+                }
+                for (name, n) in &people {
+                    if tab_button(ui, name, Some(*n), self.cu_tab.as_deref() == Some(name.as_str())).clicked() {
+                        pick = Some(Some(name.clone()));
+                    }
+                }
+                if let Some(e) = &err {
+                    ui.label(RichText::new("sprint indisponível").size(12.0).color(DANGER)).on_hover_text(e);
+                }
+            });
+        });
+        if let Some(p) = pick {
+            self.cu_tab = p;
         }
     }
 
@@ -1062,6 +1141,7 @@ impl GhApp {
         let mut clicked: Option<String> = None;
         // (PR, anchor) when a card's "Revisar" button is clicked.
         let mut review_clicked: Option<(PullRequest, Pos2)> = None;
+        let mut card_clicked: Option<(String, Rect)> = None;
         let mut toggled: Option<(u8, String)> = None;
         // Selection mode: one PR checked/unchecked, or a whole group (its selectable PRs).
         let mut check_one: Option<String> = None;
@@ -1128,10 +1208,11 @@ impl GhApp {
                         let mut extra = if pills { status_pills(pr) } else { Vec::new() };
                         extra.extend(rec.map(review_pill));
                         let tasks = self.links.tasks_of(&pr.url);
-                        let cards = task_pills(tasks);
+                        let cards = task_pills(tasks, true);
                         let author = !pr.author.eq_ignore_ascii_case(&snap.viewer);
                         match pr_row(ui, pr, sec.badge, now, extra, cards, button, check, author) {
                             RowAction::OpenTask(url) => clicked = Some(url),
+                            RowAction::Cards(r) => card_clicked = Some((pr.url.clone(), r)),
                             RowAction::Open if sel_mode => {
                                 if pickable {
                                     check_one = Some(pr.url.clone());
@@ -1238,12 +1319,81 @@ impl GhApp {
             }
         }
         self.picker_ui(ui);
-        if let Some(url) = clicked
+        if let Some(c) = card_clicked {
+            // The same button again closes it.
+            self.card_popup = if self.card_popup.as_ref().is_some_and(|(u, _)| *u == c.0) { None } else { Some(c) };
+        }
+        let from_popup = self.cards_popup_ui(ui);
+        if let Some(url) = clicked.or(from_popup)
             && let Err(e) = platform::open_url(&url)
         {
             let t = ui.input(|i| i.time);
             self.notice = Some((e, t + 5.0));
         }
+    }
+
+    /// Where a task is listed on the ClickUp side (L18): `aba: Meus · Ana`, or `fora das abas`.
+    fn clickup_tabs_label(&self, t: &Task) -> String {
+        let mut tabs: Vec<String> = Vec::new();
+        if self.tasks.as_ref().is_some_and(|ts| ts.items.iter().any(|x| x.id == t.id)) {
+            tabs.push("Meus".to_owned());
+        }
+        if let Some(Ok(sp)) = &self.sprint
+            && let Some(card) = sp.items.iter().find(|x| x.id == t.id)
+        {
+            if card.assignees.is_empty() {
+                tabs.push(clickup::NO_ASSIGNEE.to_owned());
+            }
+            tabs.extend(card.assignees.iter().cloned());
+        }
+        if tabs.is_empty() { "fora das abas".to_owned() } else { format!("aba: {}", tabs.join(" · ")) }
+    }
+
+    /// Card popup over a PR card (L18): the ClickUp card of every task linked to the PR, as on
+    /// the ClickUp side, plus the ClickUp tabs listing it; a click opens the task (or a PR pill
+    /// its PR). Esc, a click outside or the same button closes it.
+    fn cards_popup_ui(&mut self, ui: &mut Ui) -> Option<String> {
+        let (url, at) = self.card_popup.clone()?;
+        let tasks: Vec<Task> = self.links.tasks_of(&url).iter().map(|l| l.task.clone()).collect();
+        if tasks.is_empty() || self.view != Some(Source::GitHub) {
+            self.card_popup = None;
+            return None;
+        }
+        let places: Vec<String> = tasks.iter().map(|t| self.clickup_tabs_label(t)).collect();
+        let width = ui.max_rect().width();
+        let now = unix_now();
+        let mut open: Option<String> = None;
+        let area = egui::Area::new(ui.scope_id().with("cards_popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(ui.max_rect().left(), at.top() - 4.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(0, 6))
+                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ScrollArea::vertical().id_salt("cards_popup_list").max_height(320.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            for (t, place) in tasks.iter().zip(&places) {
+                                if let TaskAction::Open(u) = task_row(ui, t, now, &self.links, Some(place), false) {
+                                    open = Some(u);
+                                }
+                            }
+                        });
+                    });
+            });
+        let outside = ui.input(|i| {
+            i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| area.response.rect.contains(p) || at.contains(p))
+        });
+        if open.is_some() || outside {
+            self.card_popup = None;
+        }
+        open
     }
 
     /// ClickUp side: open tasks assigned to the user, grouped by stage (C3–C12).
@@ -1300,13 +1450,24 @@ impl GhApp {
             });
         }
 
+        // People tab (T2): that person's sprint cards; back to "Meus" when the person left the sprint.
+        let person_items = match (&self.cu_tab, &self.sprint) {
+            (Some(p), Some(Ok(sp))) if sp.people().iter().any(|(n, _)| n == p) => Some(sp.of(p)),
+            _ => None,
+        };
+        if person_items.is_none() {
+            self.cu_tab = None;
+        }
+        let items: &[Task] = person_items.as_deref().unwrap_or(&tasks.items);
+
         const SI: u8 = 0;
         let mut clicked: Option<String> = None;
+        let mut popup: Option<(String, Rect)> = None;
         let mut ev = GroupEvents::default();
         let released = ui.input(|i| i.pointer.any_released());
         let pointer = ui.ctx().pointer_interact_pos();
         let t_now = ui.input(|i| i.time);
-        if tasks.items.is_empty() {
+        if items.is_empty() {
             centered(ui, |ui| {
                 ui.label(RichText::new("Nada por aqui").size(14.0).color(TEXT));
                 ui.label(RichText::new("Nenhuma tarefa pendente.").size(12.0).color(MUTED));
@@ -1316,7 +1477,7 @@ impl GhApp {
             ScrollArea::vertical().id_salt(Tab::Tasks).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut groups: Vec<Group<Task>> =
-                    group_by_stage(&tasks.items, &tasks.stages, &self.config.clickup.stage_order)
+                    group_by_stage(items, &tasks.stages, &self.config.clickup.stage_order)
                         .into_iter()
                         .map(|(key, items)| {
                             let label = if key.is_empty() { "Sem etapa".to_owned() } else { key.clone() };
@@ -1334,8 +1495,10 @@ impl GhApp {
                 // Stage groups start open; the set holds the collapsed ones.
                 let is_open = |k: &str| !self.expanded.contains(&(Tab::Tasks, SI, k.to_owned()));
                 ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, t| {
-                    if task_row(ui, t, now, &self.links) {
-                        clicked = Some(t.url.clone());
+                    match task_row(ui, t, now, &self.links, None, true) {
+                        TaskAction::Open(url) => clicked = Some(url),
+                        TaskAction::Prs(r) => popup = Some((t.id.clone(), r)),
+                        TaskAction::None => {}
                     }
                 });
             });
@@ -1372,11 +1535,100 @@ impl GhApp {
             self.tasks_error = None;
             self.refresh_tasks();
         }
-        if let Some(url) = clicked
+        if let Some(p) = popup {
+            // The same button again closes it; opening asks GitHub for the full cards (L17).
+            if self.pr_popup.as_ref().is_some_and(|(id, _)| *id == p.0) {
+                self.pr_popup = None;
+            } else {
+                let urls: Vec<String> = self.links.prs_of(&p.0).iter().map(|l| l.url.clone()).collect();
+                self.send(Command::PrDetails(urls));
+                self.pr_popup = Some(p);
+            }
+        }
+        let from_popup = self.prs_popup_ui(ui);
+        self.picker_ui(ui);
+        if let Some(url) = clicked.or(from_popup)
             && let Err(e) = platform::open_url(&url)
         {
             self.notice = Some((e, t_now + 5.0));
         }
+    }
+
+    /// PR popup over a task card (L15): the card of every PR linked to the task, as on the
+    /// GitHub side; a click opens the PR (or a task pill its task). Esc or a click outside closes.
+    fn prs_popup_ui(&mut self, ui: &mut Ui) -> Option<String> {
+        let (task_id, at) = self.pr_popup.clone()?;
+        // Fetched full data when it has arrived (L17), else what the lists know.
+        let prs: Vec<PullRequest> =
+            self.links.prs_of(&task_id).iter().map(|l| self.pr_details.get(&l.url).cloned().unwrap_or_else(|| l.pr.clone())).collect();
+        if prs.is_empty() || self.view != Some(Source::ClickUp) {
+            self.pr_popup = None;
+            return None;
+        }
+        let viewer = self.snapshot.as_ref().map_or("", |s| s.viewer.as_str()).to_owned();
+        let tabs: Vec<String> = prs.iter().map(|p| self.snapshot.as_ref().map_or_else(String::new, |s| gh_tabs_label(s, &p.url))).collect();
+        let width = ui.max_rect().width();
+        let now = unix_now();
+        let mut open: Option<String> = None;
+        let mut review: Option<(String, Pos2)> = None;
+        let area = egui::Area::new(ui.scope_id().with("prs_popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(ui.max_rect().left(), at.top() - 4.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(0, 6))
+                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ScrollArea::vertical().id_salt("prs_popup_list").max_height(320.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            for (pr, tabs) in prs.iter().zip(&tabs) {
+                                // Everything the GitHub card shows (L17): threads, review status,
+                                // AI review, task pills and "Revisar"; plus the tab (L16) and merged.
+                                let rec = self.reviews.get(&pr.url);
+                                let mut pills = vec![(tabs.clone(), TEAL)];
+                                if pr.merged {
+                                    pills.push(("mergeado".to_owned(), ACCENT));
+                                }
+                                pills.extend(status_pills(pr));
+                                pills.extend(rec.map(review_pill));
+                                let cards = task_pills(self.links.tasks_of(&pr.url), false);
+                                let author = !pr.author.eq_ignore_ascii_case(&viewer);
+                                let button = !pr.merged && !rec.is_some_and(|r| r.running());
+                                match pr_row(ui, pr, Some(ATTENTION), now, pills, cards, button, None, author) {
+                                    RowAction::Open => open = Some(pr.url.clone()),
+                                    RowAction::OpenTask(url) => open = Some(url),
+                                    RowAction::Review(r) => review = Some((pr.url.clone(), r.left_bottom())),
+                                    RowAction::Cards(_) | RowAction::None => {}
+                                }
+                            }
+                        });
+                    });
+            });
+        let outside = ui.input(|i| {
+            // Geometric test, like the AI picker: items drawn on top hide `contains_pointer`.
+            i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| area.response.rect.contains(p) || at.contains(p))
+        });
+        if let Some((url, at)) = review {
+            // Same flow as the GitHub side: one AI starts at once, several open the picker.
+            self.pr_popup = None;
+            match self.config.review.agents.as_slice() {
+                [] => self.notice = Some(("Configure uma IA em Configurações › Revisão com IA.".into(), self.time + 5.0)),
+                [one] => {
+                    let name = one.name.clone();
+                    self.enqueue_reviews(vec![url], &name);
+                }
+                _ => self.picker = Some((url, at)),
+            }
+        } else if open.is_some() || outside {
+            self.pr_popup = None;
+        }
+        open
     }
 
     /// Home (docs/SPEC-home.md): one dashboard card per system (H4–H10).
@@ -1725,7 +1977,9 @@ impl GhApp {
     /// Dropdown with the configured AIs, under the clicked "Revisar" button.
     fn picker_ui(&mut self, ui: &mut Ui) {
         let Some((url, at)) = self.picker.clone() else { return };
-        if !matches!(self.tab, Tab::Mine | Tab::Review) || self.view != Some(Source::GitHub) {
+        // Opened from the GitHub tabs with "Revisar", or from a PR popup on the ClickUp side (L17).
+        let from_github = matches!(self.tab, Tab::Mine | Tab::Review) && self.view == Some(Source::GitHub);
+        if !from_github && self.view != Some(Source::ClickUp) {
             self.picker = None;
             return;
         }
@@ -1977,7 +2231,10 @@ impl eframe::App for GhApp {
         paint_panel(ui.painter(), full);
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            if self.selecting {
+            if self.pr_popup.is_some() || self.card_popup.is_some() {
+                self.pr_popup = None;
+                self.card_popup = None;
+            } else if self.selecting {
                 self.selecting = false;
             } else if self.view.is_some() && self.settings.is_none() {
                 self.set_view(None);
@@ -2027,6 +2284,7 @@ impl eframe::App for GhApp {
                         Ok(has_token) => {
                             if has_token != self.has_token || !token.is_empty() || s.draft.clickup != self.config.clickup {
                                 self.tasks = None;
+                                self.sprint = None;
                                 self.tasks_error = None;
                             }
                             self.has_token = has_token;
@@ -2471,7 +2729,36 @@ fn clickup_settings_ui(
 
 /// One task card: dot + id (and `↳ parent`) + age, title (max 2 rows), due date pill (C7).
 /// Returns true when clicked.
-fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
+/// GitHub tabs listing the PR, for the PR popup (L16): `aba: Meus · Prontos`, or
+/// `fora das abas` (a team PR, or merged).
+fn gh_tabs_label(s: &Snapshot, url: &str) -> String {
+    let has = |v: &[PullRequest]| v.iter().any(|p| p.url == url);
+    let tabs: Vec<&str> = [
+        ("Meus", has(&s.mine)),
+        ("Revisão", has(&s.review_requested)),
+        ("Apontamentos", has(&s.threads_on_mine) || has(&s.threads_started)),
+        ("Prontos", has(&s.ready_mine) || has(&s.ready_reviewed)),
+    ]
+    .into_iter()
+    .filter_map(|(t, on)| on.then_some(t))
+    .collect();
+    if tabs.is_empty() { "fora das abas".to_owned() } else { format!("aba: {}", tabs.join(" · ")) }
+}
+
+enum TaskAction {
+    None,
+    /// The task's url, or a linked PR's when its pill is clicked (L14).
+    Open(String),
+    /// "ver PR" clicked: its rect, to anchor the PR popup (L15).
+    Prs(Rect),
+}
+
+/// Marks the "ver PR" pill among the clickable pills (it opens the popup, not a url).
+const PRS_POPUP: &str = "prism:prs";
+
+/// `place`: a leading pill naming where the card is listed (card popup, L18); `popup_btn`: show
+/// the `ver PR` button (not inside a popup).
+fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links, place: Option<&str>, popup_btn: bool) -> TaskAction {
     let p = ui.painter().clone();
     let width = ui.available_width();
     let (mx, my, pad, pad_y, dot_col) = (CARD_MX, 3.0, 12.0, 10.0, 16.0);
@@ -2493,18 +2780,36 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
     });
     // Alert first, then the linked PRs, then the due date (L3, L6).
     let alert = links.alert_of(&t.id);
-    // "mover card" already says every PR is merged: their pills would repeat it.
-    let shown = if alert == Some(Alert::MoveCard) { &[][..] } else { links.prs_of(&t.id) };
-    let alert = alert.map(|a| (a.label().to_owned(), ATTENTION));
-    let prs = capped(shown, |l| {
-        let c = match l.state {
-            LinkState::Approved => OPEN,
-            LinkState::Merged => ACCENT,
-            _ => MUTED,
-        };
-        (format!("PR #{} · {}", l.number, l.state.label()), c)
-    });
-    let pills = alert.into_iter().chain(prs).chain(due).map(|(t, c)| (t, c, None)).collect();
+    let linked = links.prs_of(&t.id);
+    // "mover card" already says every PR is merged: their pills would repeat it. With a single
+    // PR the alert itself opens it.
+    let shown = if alert == Some(Alert::MoveCard) { &[][..] } else { linked };
+    let alert_url = (alert == Some(Alert::MoveCard) && linked.len() == 1).then(|| linked[0].url.clone());
+    let alert = alert.map(|a| (a.label().to_owned(), ATTENTION, alert_url));
+    let mut prs: Vec<(String, Color32, Option<String>)> = shown
+        .iter()
+        .take(2)
+        .map(|l| {
+            let c = match l.state {
+                LinkState::Approved => OPEN,
+                LinkState::Merged => ACCENT,
+                _ => MUTED,
+            };
+            (format!("PR #{} · {}", l.number, l.state.label()), c, Some(l.url.clone()))
+        })
+        .collect();
+    if shown.len() > 2 {
+        prs.push((format!("+{}", shown.len() - 2), MUTED, None));
+    }
+    // Opens the popup with every linked PR's card (L15).
+    let popup = match linked.len() {
+        _ if !popup_btn => None,
+        0 => None,
+        1 => Some(("ver PR".to_owned(), ACCENT, Some(PRS_POPUP.to_owned()))),
+        n => Some((format!("ver {n} PRs"), ACCENT, Some(PRS_POPUP.to_owned()))),
+    };
+    let place = place.map(|p| (p.to_owned(), TEAL, None));
+    let pills = place.into_iter().chain(alert).chain(prs).chain(popup).chain(due.map(|(t, c)| (t, c, None))).collect();
     let pills = layout_pills(&p, pills, inner_w - dot_col);
 
     let meta_h = meta_g.size().y.max(time_g.size().y);
@@ -2513,11 +2818,20 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(width, card_h + 2.0 * my), Sense::hover());
     let card = rect.shrink2(vec2(mx, my));
     let resp = ui.interact(card, ui.scope_id().with(("task", t.id.as_str())), Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return false;
-    }
     let left = card.left() + pad;
-    p.rect_filled(card, CARD_R, if resp.hovered() { CARD_HOVER } else { CARD });
+    // PR pills open the PR (L14); registered after the card, so they win the click.
+    let pills_at = pos2(left + dot_col, card.top() + pad_y + meta_h + 3.0 + title_g.size().y + 7.0);
+    let pr_hits: Vec<(egui::Response, String)> = pills
+        .links(pills_at)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (r, url))| (ui.interact(r, resp.id.with(("pr", i)), Sense::click()), url))
+        .collect();
+    if !ui.is_rect_visible(rect) {
+        return TaskAction::None;
+    }
+    let hot = resp.hovered() || pr_hits.iter().any(|(h, _)| h.hovered());
+    p.rect_filled(card, CARD_R, if hot { CARD_HOVER } else { CARD });
     p.rect_stroke(card, CARD_R, Stroke::new(1.0, CARD_STROKE), StrokeKind::Inside);
 
     let mut y = card.top() + pad_y;
@@ -2529,9 +2843,21 @@ fn task_row(ui: &mut Ui, t: &Task, now: i64, links: &Links) -> bool {
     p.galley(pos2(left + dot_col, y), title_g, TEXT);
     y += title_h;
     if !pills.is_empty() {
-        pills.paint(&p, pos2(left + dot_col, y + 7.0), None);
+        let hover = pr_hits.iter().find(|(h, _)| h.hovered()).and_then(|(h, _)| h.hover_pos());
+        pills.paint(&p, pos2(left + dot_col, y + 7.0), hover);
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked()
+    for (h, url) in pr_hits {
+        let tip = if url == PRS_POPUP { "Ver o card do PR" } else { "Abrir PR no GitHub" };
+        let rect = h.rect;
+        if h.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+            return if url == PRS_POPUP { TaskAction::Prs(rect) } else { TaskAction::Open(url) };
+        }
+    }
+    if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(&t.name).clicked() {
+        TaskAction::Open(t.url.clone())
+    } else {
+        TaskAction::None
+    }
 }
 
 /// Tasks grouped by stage: dragged order first, then the field's option order, then by name;
@@ -2870,18 +3196,10 @@ fn status_pills(pr: &PullRequest) -> Vec<(String, Color32)> {
     decision.into_iter().chain(conflict).map(|(t, c)| (t.to_owned(), c)).collect()
 }
 
-/// Up to 2 link pills, then `+N` for the rest (L3, L7).
-fn capped<T>(items: &[T], pill: impl Fn(&T) -> (String, Color32)) -> Vec<(String, Color32)> {
-    let mut v: Vec<_> = items.iter().take(2).map(pill).collect();
-    if items.len() > 2 {
-        v.push((format!("+{}", items.len() - 2), MUTED));
-    }
-    v
-}
-
 /// Linked task pills on a PR card (L7, L12, L13): `<key> · <stage>`, orange with
 /// `card adiantado` when the task is in a merge stage while the PR is open; each opens its task.
-fn task_pills(tasks: &[crate::links::TaskLink]) -> Vec<(String, Color32, Option<String>)> {
+/// `popup`: append the `ver card` button (L18; not inside a popup).
+fn task_pills(tasks: &[crate::links::TaskLink], popup: bool) -> Vec<(String, Color32, Option<String>)> {
     let mut v: Vec<_> = tasks
         .iter()
         .take(2)
@@ -2896,8 +3214,17 @@ fn task_pills(tasks: &[crate::links::TaskLink]) -> Vec<(String, Color32, Option<
     if tasks.len() > 2 {
         v.push((format!("+{}", tasks.len() - 2), MUTED, None));
     }
+    match tasks.len() {
+        0 => {}
+        _ if !popup => {}
+        1 => v.push(("ver card".to_owned(), ACCENT, Some(CARDS_POPUP.to_owned()))),
+        n => v.push((format!("ver {n} cards"), ACCENT, Some(CARDS_POPUP.to_owned()))),
+    }
     v
 }
+
+/// Marks the `ver card` pill on PR cards (it opens the card popup, not a url).
+const CARDS_POPUP: &str = "prism:cards";
 
 /// Card pills laid out left to right, wrapping to a new row when one does not fit.
 /// Each pill may carry a url (clickable task pills on PR cards).
@@ -2957,6 +3284,8 @@ enum RowAction {
     Open,
     /// A linked task pill was clicked: its ClickUp url.
     OpenTask(String),
+    /// `ver card` clicked: its rect, to anchor the card popup (L18).
+    Cards(Rect),
     /// "Revisar" clicked; the button's rect (to anchor the AI picker).
     Review(Rect),
 }
@@ -3058,7 +3387,12 @@ fn pr_row(
         pills.paint(&p, pos2(left + dot_col, y + 7.0), hover);
     }
     for (h, url) in task_hits {
-        if h.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Abrir card no ClickUp").clicked() {
+        let tip = if url == CARDS_POPUP { "Ver o card do ClickUp" } else { "Abrir card no ClickUp" };
+        let rect = h.rect;
+        if h.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+            if url == CARDS_POPUP {
+                return RowAction::Cards(rect);
+            }
             return RowAction::OpenTask(url);
         }
     }
@@ -3528,6 +3862,36 @@ mod tests {
         let g = group_by_owner(&items, "me", &["zeta".to_string()]);
         let owners: Vec<&str> = g.iter().map(|(o, _)| o.as_str()).collect();
         assert_eq!(owners, ["zeta", "Me", "acme"]);
+    }
+
+    #[test]
+    fn gh_tabs_label_lists_every_tab() {
+        let pr = |n: u64| PullRequest {
+            repo: "o/r".into(),
+            number: n,
+            title: String::new(),
+            url: format!("u{n}"),
+            author: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            is_draft: false,
+            open_threads: 0,
+            decision: Default::default(),
+            conflict: false,
+            branch: String::new(),
+            merged: false,
+        };
+        let s = Snapshot {
+            mine: vec![pr(1)],
+            ready_mine: vec![pr(1)],
+            review_requested: vec![pr(2)],
+            threads_started: vec![pr(3)],
+            ..Snapshot::default()
+        };
+        assert_eq!(gh_tabs_label(&s, "u1"), "aba: Meus · Prontos");
+        assert_eq!(gh_tabs_label(&s, "u2"), "aba: Revisão");
+        assert_eq!(gh_tabs_label(&s, "u3"), "aba: Apontamentos");
+        assert_eq!(gh_tabs_label(&s, "u9"), "fora das abas");
     }
 
     #[test]
