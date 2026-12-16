@@ -39,6 +39,10 @@ impl PrState {
 pub struct PrLink {
     pub number: u64,
     pub state: PrState,
+    /// Opens the PR (L14).
+    pub url: String,
+    /// The PR itself, for the PR popup on task cards (L15).
+    pub pr: PullRequest,
 }
 
 /// A task as seen from a PR card.
@@ -50,6 +54,8 @@ pub struct TaskLink {
     pub url: String,
     /// The task is already in a merge stage while this PR is still open (L12).
     pub ahead: bool,
+    /// The task itself, for the card popup on PR cards (L18).
+    pub task: Task,
 }
 
 /// Stage and PR disagree (L4, L5).
@@ -98,6 +104,7 @@ impl Links {
             &snap.threads_started,
             &snap.ready_mine,
             &snap.ready_reviewed,
+            &snap.team_open,
             &snap.merged,
         ]
         .into_iter()
@@ -120,7 +127,10 @@ impl Links {
             if let Some(a) = alert(t, &linked, merge_stages) {
                 links.alerts.insert(t.id.clone(), a);
             }
-            let v = linked.iter().map(|p| PrLink { number: p.number, state: PrState::of(p) }).collect();
+            let v = linked
+                .iter()
+                .map(|p| PrLink { number: p.number, state: PrState::of(p), url: p.url.clone(), pr: (*p).clone() })
+                .collect();
             links.by_task.insert(t.id.clone(), v);
         }
         for t in others {
@@ -163,16 +173,11 @@ pub fn mentions(hay: &str, needle: &str) -> bool {
     hay.match_indices(&needle).any(|(i, m)| !alnum(hay[..i].chars().next_back()) && !alnum(hay[i + m.len()..].chars().next()))
 }
 
-/// Keys like `AB-123` mentioned by the snapshot's PRs (title or branch) that are not among
-/// `tasks`, for the prefixes the user's own custom ids use (`AB-`). Uppercase, sorted, unique.
+/// Task-like ids (`AB-123`: 2–6 letters, `-`, digits, as a whole token) mentioned by the titles
+/// or branches of the open PRs the GitHub side lists, that are not among `tasks` (L11).
+/// Uppercase, sorted, unique. Merged PRs are left out: only open ones show task pills.
 pub fn missing_keys(snap: &Snapshot, tasks: &[Task]) -> Vec<String> {
     let known: HashSet<String> = tasks.iter().map(|t| t.key.to_uppercase()).collect();
-    let prefixes: HashSet<String> = tasks
-        .iter()
-        .filter_map(|t| t.key.rsplit_once('-'))
-        .filter(|(p, n)| !p.is_empty() && !p.starts_with('#') && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-        .map(|(p, _)| format!("{}-", p.to_uppercase()))
-        .collect();
     let mut out: Vec<String> = [
         &snap.mine,
         &snap.review_requested,
@@ -180,29 +185,36 @@ pub fn missing_keys(snap: &Snapshot, tasks: &[Task]) -> Vec<String> {
         &snap.threads_started,
         &snap.ready_mine,
         &snap.ready_reviewed,
-        &snap.merged,
     ]
     .into_iter()
     .flatten()
-    .flat_map(|p| [p.title.to_uppercase(), p.branch.to_uppercase()])
-    .flat_map(|text| {
-        let mut found = Vec::new();
-        for pre in &prefixes {
-            for (i, _) in text.match_indices(pre.as_str()) {
-                let digits: String = text[i + pre.len()..].chars().take_while(char::is_ascii_digit).collect();
-                let before = text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
-                let after = text[i + pre.len() + digits.len()..].chars().next().is_some_and(char::is_alphanumeric);
-                if !digits.is_empty() && !before && !after {
-                    found.push(format!("{pre}{digits}"));
-                }
-            }
-        }
-        found
-    })
+    .flat_map(|p| [task_ids(&p.title), task_ids(&p.branch)])
+    .flatten()
     .filter(|k| !known.contains(k))
     .collect();
     out.sort();
     out.dedup();
+    out
+}
+
+/// Every `AB-123`-like token in `text`, uppercased.
+fn task_ids(text: &str) -> Vec<String> {
+    let b = text.to_ascii_uppercase().into_bytes();
+    let mut out = Vec::new();
+    for i in 0..b.len() {
+        if i > 0 && b[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let letters = b[i..].iter().take_while(|c| c.is_ascii_uppercase()).count();
+        if !(2..=6).contains(&letters) || b.get(i + letters) != Some(&b'-') {
+            continue;
+        }
+        let d0 = i + letters + 1;
+        let digits = b[d0..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && !b.get(d0 + digits).is_some_and(u8::is_ascii_alphanumeric) {
+            out.push(String::from_utf8_lossy(&b[i..d0 + digits]).into_owned());
+        }
+    }
     out
 }
 
@@ -217,6 +229,7 @@ fn task_link(t: &Task, pr: &PullRequest, merge_stages: &[String]) -> TaskLink {
         stage: t.stage.clone(),
         url: t.url.clone(),
         ahead: !pr.merged && in_merge_stage(t, merge_stages),
+        task: t.clone(),
     }
 }
 
@@ -334,19 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_keys_by_known_prefixes() {
+    fn missing_keys_any_prefix_open_prs_only() {
         let snap = Snapshot {
             mine: vec![
                 pr(1, "feat(docs): x", "feat/AG-4953", false),
-                pr(2, "AG-12 e ag-77", "x", false),
+                pr(2, "AG-12 e ag-77", "reg-2276", false),
                 pr(3, "bump protobufjs-7.6.6", "dependabot/AG-5x", false),
-                pr(4, "XAG-9", "AG-", false),
+                pr(4, "1AG-9 e ABCDEFG-1", "AG-", false),
             ],
+            merged: vec![pr(5, "REG-1", "x", true)],
             ..Snapshot::default()
         };
         let tasks = [task("AG-12", None), task("#abc", None)];
-        assert_eq!(missing_keys(&snap, &tasks), ["AG-4953", "AG-77"]);
-        assert!(missing_keys(&snap, &[task("#abc", None)]).is_empty());
+        assert_eq!(missing_keys(&snap, &tasks), ["AG-4953", "AG-77", "REG-2276"]);
+        assert_eq!(task_ids("[REG-2304] e (ST-07)"), ["REG-2304", "ST-07"]);
     }
 
     #[test]
@@ -372,3 +386,4 @@ mod tests {
         assert_eq!(l.alert_of("AB-2"), None);
     }
 }
+

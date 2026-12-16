@@ -14,6 +14,8 @@ const MSG_RATE_LIMIT: &str = "Limite de requisições do GitHub atingido. Tente 
 const MAX_REPO_PAGES: usize = 20;
 /// How far back merged PRs are fetched for task links.
 const MERGED_DAYS: i64 = 30;
+/// Pages of 100 per team PR search (GitHub search stops at 1000 results).
+const TEAM_PAGES: usize = 10;
 
 /// Runs `gh auth token` (no console window); falls back to env GITHUB_TOKEN.
 pub fn get_token() -> Result<String, String> {
@@ -67,6 +69,54 @@ impl Client {
         let mut s = parse_snapshot(&data)?;
         s.fetched_at = now_unix();
         Ok(s)
+    }
+
+    /// Full card data of these PRs (at most 20), for the PR popup on task cards (L17): review
+    /// decision, conflict and every unresolved thread, whoever the author.
+    pub fn pr_details(&self, urls: &[String]) -> Result<Vec<PullRequest>, String> {
+        let urls = &urls[..urls.len().min(20)];
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let defs: Vec<String> = (0..urls.len()).map(|i| format!("$u{i}: URI!")).collect();
+        let fields: Vec<String> = (0..urls.len()).map(|i| format!("r{i}: resource(url: $u{i}) {{ ...Full }}")).collect();
+        let query = format!(
+            "query({}) {{ {} }} {DETAILS_FRAGMENT}",
+            defs.join(", "),
+            fields.join(" ")
+        );
+        let vars: serde_json::Map<String, Value> = urls.iter().enumerate().map(|(i, u)| (format!("u{i}"), json!(u))).collect();
+        let data = self.graphql(&query, Value::Object(vars))?;
+        Ok(parse_details(&data, urls.len()))
+    }
+
+    /// The team's PRs in `owners` (users or orgs) for task links (SPEC-team T5): open ones and
+    /// those merged in the last `MERGED_DAYS`, any author, at most 1000 each.
+    pub fn fetch_team_prs(&self, owners: &[String]) -> Result<(Vec<PullRequest>, Vec<PullRequest>), String> {
+        if owners.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let scope: Vec<String> = owners.iter().map(|o| format!("user:{o}")).collect();
+        let scope = scope.join(" ");
+        let since = iso_date(now_unix() - MERGED_DAYS * 86_400);
+        let open = self.search_all(&format!("is:pr is:open archived:false {scope} sort:updated-desc"))?;
+        let merged = self.search_all(&format!("is:pr is:merged merged:>={since} {scope} sort:updated-desc"))?;
+        Ok((open, merged))
+    }
+
+    fn search_all(&self, q: &str) -> Result<Vec<PullRequest>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..TEAM_PAGES {
+            let data = self.graphql(TEAM_QUERY, json!({ "q": q, "cursor": cursor }))?;
+            let (mut page, next) = parse_search_page(&data);
+            out.append(&mut page);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// Repos the user can access (owner, collaborator, org member), sorted.
@@ -159,6 +209,7 @@ pub fn filter_snapshot(s: Snapshot, repos: &RepoSet) -> Snapshot {
         ready_mine: keep(s.ready_mine),
         ready_reviewed: keep(s.ready_reviewed),
         merged: keep(s.merged),
+        team_open: keep(s.team_open),
         fetched_at: s.fetched_at,
         viewer: s.viewer,
     }
@@ -178,13 +229,13 @@ query($mergedMine: String!, $mergedReviewed: String!) {
     nodes { ...Pr }
   }
   mine: search(type: ISSUE, first: 50, query: "is:pr is:open author:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
+    nodes { ...PrThreads ...BotSummary ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } } } } }
   }
   review: search(type: ISSUE, first: 50, query: "is:pr is:open review-requested:@me archived:false") {
-    nodes { ...Pr }
+    nodes { ...PrThreads ...BotSummary ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
   }
   reviewed: search(type: ISSUE, first: 50, query: "is:pr is:open reviewed-by:@me -author:@me archived:false") {
-    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable } }
+    nodes { ...PrThreads ... on PullRequest { reviewDecision mergeable latestReviews(first: 20) { nodes { author { login } state } } } }
   }
 }
 fragment Pr on PullRequest {
@@ -192,11 +243,41 @@ fragment Pr on PullRequest {
   author { login }
   repository { nameWithOwner }
 }
+fragment BotSummary on PullRequest {
+  headRefOid
+  comments(last: 5) { nodes { author { __typename } body } }
+}
 fragment PrThreads on PullRequest {
   ...Pr
   reviewThreads(first: 100) {
     nodes { isResolved comments(first: 1) { nodes { author { login } } } }
   }
+}
+"#;
+
+/// Fields of a PR popup card (L17).
+const DETAILS_FRAGMENT: &str = r#"
+fragment Full on PullRequest {
+  number title url isDraft createdAt updatedAt headRefName merged reviewDecision mergeable
+  author { login }
+  repository { nameWithOwner }
+  reviewThreads(first: 100) { nodes { isResolved } }
+}
+"#;
+
+/// One page of a PR search for the team's PRs (SPEC-team T5): light fields only
+/// (`reviewDecision` alone makes a page ~6x slower).
+const TEAM_QUERY: &str = r#"
+query($q: String!, $cursor: String) {
+  search(type: ISSUE, first: 100, after: $cursor, query: $q) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ...Pr }
+  }
+}
+fragment Pr on PullRequest {
+  number title url isDraft createdAt updatedAt headRefName merged
+  author { login }
+  repository { nameWithOwner }
 }
 "#;
 
@@ -292,7 +373,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
             let open = count_threads(n, |_| true);
             if open > 0 {
                 threads_on_mine.push(PullRequest { open_threads: open, ..pr.clone() });
-            } else if !pr.is_draft && reviewed_by_other(n, viewer) {
+            } else if !pr.is_draft && (reviewed_by_other(n, &pr.author) || bot_reviewed_head(n)) {
                 // R11a: reviewed by someone else and nothing left open.
                 ready_mine.push(pr.clone());
             }
@@ -300,14 +381,34 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         }
     }
 
-    let review_requested: Vec<PullRequest> =
-        nodes("review")?.iter().filter_map(parse_pr).collect();
+    let mut review_requested = Vec::new();
+    let mut ready_reviewed = Vec::new();
+    for n in nodes("review")? {
+        if let Some(pr) = parse_pr(n) {
+            // R11d: already approved by the viewer -> only "Prontos".
+            if pr.author != viewer && approved_by(n, viewer) {
+                ready_reviewed.push(pr);
+                continue;
+            }
+            // R11c: waiting for the viewer's review, but someone else already reviewed it and
+            // nothing is left open: only approval and merge remain.
+            let reviewed = reviewed_by_other(n, &pr.author) || bot_reviewed_head(n);
+            if !pr.is_draft && pr.author != viewer && reviewed && count_threads(n, |_| true) == 0 {
+                ready_reviewed.push(pr.clone());
+            }
+            review_requested.push(pr);
+        }
+    }
 
     let mut threads_started = Vec::new();
-    let mut ready_reviewed = Vec::new();
     for n in nodes("reviewed")? {
         if let Some(pr) = parse_pr(n) {
             if pr.author == viewer {
+                continue;
+            }
+            // R11d: approved by the viewer -> only "Prontos", even with threads still open.
+            if approved_by(n, viewer) {
+                ready_reviewed.push(pr);
                 continue;
             }
             // R3b: unresolved threads started by the viewer on someone else's PR.
@@ -341,6 +442,7 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
         ready_mine,
         ready_reviewed,
         merged,
+        team_open: Vec::new(),
         fetched_at: 0,
         viewer: viewer.to_string(),
     };
@@ -358,10 +460,38 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot, String> {
     Ok(s)
 }
 
-/// Whether someone other than `viewer` left a review (any state) on the PR.
-fn reviewed_by_other(pr: &Value, viewer: &str) -> bool {
+/// Whether a bot posted a review summary comment (`<!-- pr-review-summary -->`, e.g. Claude's
+/// GitHub review) for the PR's current head commit: such bots review through a plain comment
+/// plus threads, never a formal review (R11a/R11c).
+fn bot_reviewed_head(pr: &Value) -> bool {
+    let Some(head) = pr.get("headRefOid").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let marker = format!("\"reviewed_head\":\"{head}\"");
+    pr.pointer("/comments/nodes").and_then(Value::as_array).is_some_and(|cs| {
+        cs.iter().any(|c| {
+            let body = c.get("body").and_then(Value::as_str).unwrap_or_default();
+            c.pointer("/author/__typename").and_then(Value::as_str) == Some("Bot")
+                && body.contains("<!-- pr-review-summary -->")
+                && body.contains(&marker)
+        })
+    })
+}
+
+/// Whether `login`'s latest review on the PR is an approval.
+fn approved_by(pr: &Value, login: &str) -> bool {
     pr.pointer("/latestReviews/nodes").and_then(Value::as_array).is_some_and(|rs| {
-        rs.iter().any(|r| r.pointer("/author/login").and_then(Value::as_str).is_some_and(|a| a != viewer))
+        rs.iter().any(|r| {
+            r.pointer("/author/login").and_then(Value::as_str) == Some(login)
+                && r.get("state").and_then(Value::as_str) == Some("APPROVED")
+        })
+    })
+}
+
+/// Whether someone other than `author` (the PR's author) left a review (any state) on the PR.
+fn reviewed_by_other(pr: &Value, author: &str) -> bool {
+    pr.pointer("/latestReviews/nodes").and_then(Value::as_array).is_some_and(|rs| {
+        rs.iter().any(|r| r.pointer("/author/login").and_then(Value::as_str).is_some_and(|a| a != author))
     })
 }
 
@@ -404,6 +534,26 @@ fn parse_pr(n: &Value) -> Option<PullRequest> {
         branch: s("/headRefName").unwrap_or_default().to_string(),
         merged: n.get("merged").and_then(Value::as_bool).unwrap_or(false),
     })
+}
+
+/// Parses a `pr_details` answer (`r0`, `r1`…): each PR with all its unresolved threads counted.
+fn parse_details(data: &Value, n: usize) -> Vec<PullRequest> {
+    (0..n)
+        .filter_map(|i| {
+            let node = data.get(format!("r{i}"))?;
+            let pr = parse_pr(node)?;
+            Some(PullRequest { open_threads: count_threads(node, |_| true), ..pr })
+        })
+        .collect()
+}
+
+/// Parses one TEAM_QUERY page: (PRs, next cursor if more pages).
+fn parse_search_page(data: &Value) -> (Vec<PullRequest>, Option<String>) {
+    let prs = data.pointer("/search/nodes").and_then(Value::as_array).into_iter().flatten().filter_map(parse_pr).collect();
+    let next = (data.pointer("/search/pageInfo/hasNextPage").and_then(Value::as_bool) == Some(true))
+        .then(|| data.pointer("/search/pageInfo/endCursor").and_then(Value::as_str).map(str::to_owned))
+        .flatten();
+    (prs, next)
 }
 
 /// Parses the `data` object of REPOS_QUERY: (repos, next cursor if more pages).
@@ -633,6 +783,66 @@ mod tests {
         let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
         assert_eq!(nums(&s.ready_mine), vec![3]);
         assert_eq!(nums(&s.ready_reviewed), vec![23]);
+
+        // R11c: review requested from me; #11 reviewed by bob, nothing open -> ready;
+        // #10 has an open thread -> not; a review only by the author does not count.
+        let mut d = fixture();
+        d["review"]["nodes"][0]["latestReviews"] = review("bob");
+        d["review"]["nodes"][0]["reviewThreads"] = json!({ "nodes": [thread(false, Some("bob"))] });
+        d["review"]["nodes"][1]["latestReviews"] = review("bob");
+        let mut own = pr("org/c", 13, "ann", "2024-01-07T00:00:00Z", vec![]);
+        own["latestReviews"] = review("ann");
+        d["review"]["nodes"].as_array_mut().unwrap().push(own);
+        let s = parse_snapshot(&d).unwrap();
+        assert_eq!(nums(&s.ready_reviewed), vec![11]);
+        assert_eq!(nums(&s.review_requested), vec![13, 11, 10], "still listed in Revisão");
+    }
+
+    #[test]
+    fn bot_summary_for_current_head_counts_as_review() {
+        let summary = |kind: &str, head: &str| {
+            json!({ "nodes": [ { "author": { "__typename": kind },
+                "body": format!("<!-- pr-review-summary -->\n<!-- pr-review-state: {{\"reviewed_head\":\"{head}\"}} -->\nResumo") } ] })
+        };
+        let mut d = fixture();
+        // Revisão: #11 bot summary for its head -> ready; #10 has an open thread -> not.
+        for i in [0, 1] {
+            d["review"]["nodes"][i]["headRefOid"] = json!("abc");
+            d["review"]["nodes"][i]["comments"] = summary("Bot", "abc");
+        }
+        d["review"]["nodes"][0]["reviewThreads"] = json!({ "nodes": [thread(false, Some("claude"))] });
+        // Mine: #3 (nothing open) summary for an older head -> not ready; #1 by a user -> not.
+        d["mine"]["nodes"][2]["headRefOid"] = json!("new");
+        d["mine"]["nodes"][2]["comments"] = summary("Bot", "old");
+        d["mine"]["nodes"][0]["headRefOid"] = json!("abc");
+        d["mine"]["nodes"][0]["comments"] = summary("User", "abc");
+        let s = parse_snapshot(&d).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.ready_reviewed), vec![11]);
+        assert!(s.ready_mine.is_empty());
+
+        d["mine"]["nodes"][2]["comments"] = summary("Bot", "new");
+        assert_eq!(nums(&parse_snapshot(&d).unwrap().ready_mine), vec![3]);
+    }
+
+    #[test]
+    fn r11d_approved_by_me_moves_to_prontos_only() {
+        let approved = |by: &str, state: &str| json!({ "nodes": [ { "author": { "login": by }, "state": state } ] });
+        let mut d = fixture();
+        // #10 in Revisão and #20 in "Que eu fiz" (open threads): both approved by me.
+        d["review"]["nodes"][0]["latestReviews"] = approved("me", "APPROVED");
+        d["reviewed"]["nodes"][0]["latestReviews"] = approved("me", "APPROVED");
+        // #11 approved by bob only (stays in Revisão; also ready by R11c, nothing open);
+        // #21 commented by me: unchanged.
+        d["review"]["nodes"][1]["latestReviews"] = approved("bob", "APPROVED");
+        d["reviewed"]["nodes"][1]["latestReviews"] = approved("me", "COMMENTED");
+        let s = parse_snapshot(&d).unwrap();
+        let nums = |v: &Vec<PullRequest>| v.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(nums(&s.review_requested), vec![11]);
+        assert!(s.threads_started.is_empty());
+        let mut ready = nums(&s.ready_reviewed);
+        ready.sort();
+        assert_eq!(ready, vec![10, 11, 20]);
     }
 
     #[test]
@@ -655,6 +865,28 @@ mod tests {
         assert_eq!(filter_snapshot(s, &repos).merged.len(), 1);
         // Older responses without the merged sections still parse.
         assert!(parse_snapshot(&fixture()).unwrap().merged.is_empty());
+    }
+
+    #[test]
+    fn team_search_page_parsed_with_cursor() {
+        let mut p = pr("org/c", 40, "ann", "2024-05-01T00:00:00Z", vec![]);
+        p["headRefName"] = json!("reg-1");
+        let data = json!({ "search": { "pageInfo": { "hasNextPage": true, "endCursor": "c1" }, "nodes": [p, {}] } });
+        let (prs, next) = parse_search_page(&data);
+        assert_eq!((prs.len(), prs[0].branch.as_str(), next.as_deref()), (1, "reg-1", Some("c1")));
+        let last = json!({ "search": { "pageInfo": { "hasNextPage": false, "endCursor": "c2" }, "nodes": [] } });
+        assert_eq!(parse_search_page(&last).1, None);
+    }
+
+    #[test]
+    fn pr_details_count_every_open_thread() {
+        let mut a = pr("org/c", 50, "ann", "2024-05-01T00:00:00Z", vec![thread(false, Some("bob")), thread(false, None), thread(true, None)]);
+        a["reviewDecision"] = json!("CHANGES_REQUESTED");
+        a["mergeable"] = json!("CONFLICTING");
+        let data = json!({ "r0": a, "r1": null });
+        let v = parse_details(&data, 2);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].open_threads, v[0].decision, v[0].conflict), (2, Decision::ChangesRequested, true));
     }
 
     #[test]
