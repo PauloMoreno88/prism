@@ -1194,7 +1194,8 @@ impl GhApp {
                         pointer,
                     };
                     let is_open = |k: &str| self.expanded.contains(&(tab, si, k.to_owned()));
-                    let ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, pr| {
+                    let repo_of = |pr: &PullRequest| pr.repo.split_once('/').map_or(pr.repo.clone(), |(_, r)| r.to_owned());
+                    let ev = group_list(ui, &mut groups, &cx, &is_open, Some(&repo_of), &mut |ui, pr| {
                         let rec = self.reviews.get(&pr.url);
                         let pickable = !rec.is_some_and(|r| r.running());
                         // "Revisar" in the mine and review tabs, unless a review is queued/running.
@@ -1494,7 +1495,7 @@ impl GhApp {
                 };
                 // Stage groups start open; the set holds the collapsed ones.
                 let is_open = |k: &str| !self.expanded.contains(&(Tab::Tasks, SI, k.to_owned()));
-                ev = group_list(ui, &mut groups, &cx, &is_open, &mut |ui, t| {
+                ev = group_list(ui, &mut groups, &cx, &is_open, None, &mut |ui, t| {
                     match task_row(ui, t, now, &self.links, None, true) {
                         TaskAction::Open(url) => clicked = Some(url),
                         TaskAction::Prs(r) => popup = Some((t.id.clone(), r)),
@@ -3445,12 +3446,14 @@ struct GroupEvents {
 }
 
 /// Group headers (click toggles, drag reorders with a live preview and a lifted card) and,
-/// for open groups, their items drawn by `row`.
+/// for open groups, their items drawn by `row`. With `sub`, items sharing a sub key (the repo
+/// of a PR; items must come sorted by it) get a sub-header before them.
 fn group_list<T>(
     ui: &mut Ui,
     groups: &mut Vec<Group<'_, T>>,
     cx: &GroupCtx,
     is_open: &dyn Fn(&str) -> bool,
+    sub: Option<&dyn Fn(&T) -> String>,
     row: &mut dyn FnMut(&mut Ui, &T),
 ) -> GroupEvents {
     let mut ev = GroupEvents::default();
@@ -3517,7 +3520,16 @@ fn group_list<T>(
             ev.drag_start = Some((g.key.clone(), dy));
         }
         if open && !reordering {
-            for it in &g.items {
+            let mut prev: Option<String> = None;
+            for (i, it) in g.items.iter().enumerate() {
+                if let Some(sub) = sub {
+                    let k = sub(it);
+                    if prev.as_ref() != Some(&k) {
+                        let n = g.items[i..].iter().take_while(|x| sub(x) == k).count();
+                        sub_header(ui, &k, n);
+                        prev = Some(k);
+                    }
+                }
                 row(ui, it);
             }
         }
@@ -3549,6 +3561,23 @@ fn group_list<T>(
         paint_group_header(p, card, label, count, style);
     }
     ev
+}
+
+/// Repo sub-header inside an open owner group: "repo · n", indented under the owner name.
+fn sub_header(ui: &mut Ui, label: &str, count: usize) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let x = rect.left() + PAD_X + 18.0;
+    let cy = rect.center().y + 2.0;
+    let count_g = p.layout_no_wrap(format!("· {count}"), FontId::proportional(11.5), MUTED);
+    let name_w = (rect.right() - x - PAD_X - count_g.size().x - 8.0).max(20.0);
+    let name_g = p.layout_job(elided_job(label.to_owned(), semibold(11.5), MUTED, name_w, 1));
+    let name_w = name_g.size().x;
+    p.galley(pos2(x, cy - name_g.size().y / 2.0), name_g, MUTED);
+    p.galley(pos2(x + name_w + 5.0, cy - count_g.size().y / 2.0), count_g, MUTED);
 }
 
 /// Section title inside a tab (Fluent style): colored dot + "Title · n" + hint.
@@ -3656,7 +3685,8 @@ fn paint_group_header(p: &egui::Painter, rect: Rect, label: &str, count: usize, 
 
 /// Groups PRs by repo owner. Owners in `order` (user-dragged, lowercase) come first in
 /// that order; the rest follow with the viewer's own repos first, then A–Z.
-/// Order inside each group is preserved (most recently updated first).
+/// Inside each group PRs are sorted by repo (A–Z), keeping their order within a repo
+/// (most recently updated first).
 fn group_by_owner<'a>(
     items: &'a [PullRequest],
     viewer: &str,
@@ -3669,6 +3699,9 @@ fn group_by_owner<'a>(
             Some((_, v)) => v.push(pr),
             None => groups.push((owner.to_owned(), vec![pr])),
         }
+    }
+    for (_, prs) in &mut groups {
+        prs.sort_by_key(|p| p.repo.to_lowercase());
     }
     groups.sort_by_key(|(o, _)| {
         let lc = o.to_lowercase();
@@ -3849,14 +3882,14 @@ mod tests {
             branch: String::new(),
             merged: false,
         };
-        let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5)];
+        let items = vec![pr("zeta/a", 1), pr("Me/x", 2), pr("acme/b", 3), pr("zeta/c", 4), pr("me/y", 5), pr("zeta/a", 6)];
         let g = group_by_owner(&items, "me", &[]);
         let owners: Vec<&str> = g.iter().map(|(o, _)| o.as_str()).collect();
         // GitHub logins are case-insensitive: "Me" and "me" are the same (viewer) group, first.
         assert_eq!(owners, ["Me", "acme", "zeta"]);
         let nums = |i: usize| g[i].1.iter().map(|p| p.number).collect::<Vec<_>>();
         assert_eq!(nums(0), [2, 5]);
-        assert_eq!(nums(2), [1, 4], "order inside a group is preserved");
+        assert_eq!(nums(2), [1, 6, 4], "sorted by repo, order inside a repo preserved");
 
         // Saved (dragged) order wins; unknown owners follow the default rule.
         let g = group_by_owner(&items, "me", &["zeta".to_string()]);
