@@ -44,7 +44,7 @@ A lightweight, secure native Windows app **pinned to the taskbar** like any othe
 | R4 | Every list is filtered by the repositories selected in the settings. |
 | R5 | Settings list accessible repos (owner, collaborator, org member) with search and checkboxes; saved to `config.json`. |
 | R6 | Each item shows `owner/repo`, `#number`, `@author` (omitted on the user's own PRs), title, time since update and open thread count (when applicable). Clicking opens the PR in the browser. |
-| R6a | Inside each owner group, PRs are sub-grouped by repository (A–Z), each repo with a non-collapsible sub-header `repo · n`; PRs keep their order (most recently updated first) within a repo. |
+| R6a | Inside each owner group, PRs are sub-grouped by repository (A–Z), each repo with a collapsible sub-header `repo · n` (open by default, state kept for the session, all open while selecting); PRs keep their order (most recently updated first) within a repo. |
 | R7 | Automatic refresh every N minutes (default 5) and a "Refresh" button. |
 | R8 | Taskbar behavior described above (pinnable, single instance, minimizes on focus loss). |
 | R9 | Clear states: loading, empty, error (e.g. `gh` not logged in, offline, rate limit). |

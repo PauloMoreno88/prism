@@ -212,6 +212,8 @@ pub struct GhApp {
 
     /// Expanded owner groups per (tab, section) (session only; collapsed by default).
     expanded: HashSet<(Tab, u8, String)>,
+    /// Collapsed repo sub-groups per (tab, section), keyed `owner/repo` (session only; open by default).
+    collapsed_repos: HashSet<(Tab, u8, String)>,
     /// Owner group being held: (section, owner, pointer offset from the header top).
     drag: Option<(u8, String, f32)>,
     /// Group settling into its slot after a drop: (section, owner, until `input.time`).
@@ -329,6 +331,7 @@ impl GhApp {
             toast_open: false,
             notice: toast_err.map(|e| (e, 8.0)),
             expanded: HashSet::new(),
+            collapsed_repos: HashSet::new(),
             drag: None,
             settle: None,
             reviews: review::load_log(),
@@ -1143,6 +1146,7 @@ impl GhApp {
         let mut review_clicked: Option<(PullRequest, Pos2)> = None;
         let mut card_clicked: Option<(String, Rect)> = None;
         let mut toggled: Option<(u8, String)> = None;
+        let mut repo_toggled: Option<(u8, String)> = None;
         // Selection mode: one PR checked/unchecked, or a whole group (its selectable PRs).
         let mut check_one: Option<String> = None;
         let mut check_group: Option<(Vec<String>, bool)> = None;
@@ -1195,7 +1199,8 @@ impl GhApp {
                     };
                     let is_open = |k: &str| self.expanded.contains(&(tab, si, k.to_owned()));
                     let repo_of = |pr: &PullRequest| pr.repo.split_once('/').map_or(pr.repo.clone(), |(_, r)| r.to_owned());
-                    let ev = group_list(ui, &mut groups, &cx, &is_open, Some(&repo_of), &mut |ui, pr| {
+                    let repo_open = |owner: &str, repo: &str| !self.collapsed_repos.contains(&(tab, si, format!("{owner}/{repo}")));
+                    let ev = group_list(ui, &mut groups, &cx, &is_open, Some((&repo_of, &repo_open)), &mut |ui, pr| {
                         let rec = self.reviews.get(&pr.url);
                         let pickable = !rec.is_some_and(|r| r.running());
                         // "Revisar" in the mine and review tabs, unless a review is queued/running.
@@ -1226,6 +1231,9 @@ impl GhApp {
                     });
                     if let Some(k) = ev.toggled {
                         toggled = Some((si, k));
+                    }
+                    if let Some((owner, repo)) = ev.sub_toggled {
+                        repo_toggled = Some((si, format!("{owner}/{repo}")));
                     }
                     if let Some((k, dy)) = ev.drag_start {
                         drag_start = Some((si, k, dy));
@@ -1273,6 +1281,12 @@ impl GhApp {
             let key = (self.tab, si, owner);
             if !self.expanded.remove(&key) {
                 self.expanded.insert(key);
+            }
+        }
+        if let Some((si, repo)) = repo_toggled {
+            let key = (self.tab, si, repo);
+            if !self.collapsed_repos.remove(&key) {
+                self.collapsed_repos.insert(key);
             }
         }
 
@@ -3443,17 +3457,23 @@ struct GroupEvents {
     dropped: Option<(Vec<String>, String)>,
     /// Header clicked in selection mode.
     header_clicked: Option<String>,
+    /// (group key, sub key) when a sub-header is clicked.
+    sub_toggled: Option<(String, String)>,
 }
 
+/// Sub-grouping of a group's items: (sub key of an item, is (group key, sub key) open).
+type SubGroups<'a, T> = (&'a dyn Fn(&T) -> String, &'a dyn Fn(&str, &str) -> bool);
+
 /// Group headers (click toggles, drag reorders with a live preview and a lifted card) and,
-/// for open groups, their items drawn by `row`. With `sub`, items sharing a sub key (the repo
-/// of a PR; items must come sorted by it) get a sub-header before them.
+/// for open groups, their items drawn by `row`. With `sub` (sub key of an item, is (group, sub)
+/// open), items sharing a sub key (the repo of a PR; items must come sorted by it) get a
+/// collapsible sub-header before them; every sub-group shows open while selecting.
 fn group_list<T>(
     ui: &mut Ui,
     groups: &mut Vec<Group<'_, T>>,
     cx: &GroupCtx,
     is_open: &dyn Fn(&str) -> bool,
-    sub: Option<&dyn Fn(&T) -> String>,
+    sub: Option<SubGroups<'_, T>>,
     row: &mut dyn FnMut(&mut Ui, &T),
 ) -> GroupEvents {
     let mut ev = GroupEvents::default();
@@ -3521,16 +3541,22 @@ fn group_list<T>(
         }
         if open && !reordering {
             let mut prev: Option<String> = None;
+            let mut sub_open = true;
             for (i, it) in g.items.iter().enumerate() {
-                if let Some(sub) = sub {
+                if let Some((sub, sub_is_open)) = sub {
                     let k = sub(it);
                     if prev.as_ref() != Some(&k) {
                         let n = g.items[i..].iter().take_while(|x| sub(x) == k).count();
-                        sub_header(ui, &k, n);
+                        sub_open = cx.sel_mode || sub_is_open(&g.key, &k);
+                        if sub_header(ui, &k, n, sub_open, !cx.sel_mode) {
+                            ev.sub_toggled = Some((g.key.clone(), k.clone()));
+                        }
                         prev = Some(k);
                     }
                 }
-                row(ui, it);
+                if sub_open {
+                    row(ui, it);
+                }
             }
         }
     }
@@ -3563,21 +3589,37 @@ fn group_list<T>(
     ev
 }
 
-/// Repo sub-header inside an open owner group: "repo · n", indented under the owner name.
-fn sub_header(ui: &mut Ui, label: &str, count: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+/// Repo sub-header inside an open owner group: chevron + "repo · n", indented under the owner
+/// name. Returns true when clicked (only if `clickable`).
+fn sub_header(ui: &mut Ui, label: &str, count: usize, open: bool, clickable: bool) -> bool {
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), sense);
+    let clicked = clickable && resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
     if !ui.is_rect_visible(rect) {
-        return;
+        return clicked;
     }
     let p = ui.painter();
-    let x = rect.left() + PAD_X + 18.0;
-    let cy = rect.center().y + 2.0;
+    if clickable && ui.rect_contains_pointer(rect) {
+        p.rect_filled(rect.shrink2(vec2(CARD_MX, 1.0)), CARD_R, CARD);
+    }
+    let cy = rect.center().y;
+    if clickable {
+        let c = pos2(rect.left() + PAD_X + 24.0, cy);
+        let tri = if open {
+            vec![c + vec2(-3.0, -1.2), c + vec2(3.0, -1.2), c + vec2(0.0, 2.2)]
+        } else {
+            vec![c + vec2(-1.2, -3.0), c + vec2(2.2, 0.0), c + vec2(-1.2, 3.0)]
+        };
+        p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
+    }
+    let x = rect.left() + PAD_X + 34.0;
     let count_g = p.layout_no_wrap(format!("· {count}"), FontId::proportional(11.5), MUTED);
     let name_w = (rect.right() - x - PAD_X - count_g.size().x - 8.0).max(20.0);
     let name_g = p.layout_job(elided_job(label.to_owned(), semibold(11.5), MUTED, name_w, 1));
     let name_w = name_g.size().x;
     p.galley(pos2(x, cy - name_g.size().y / 2.0), name_g, MUTED);
     p.galley(pos2(x + name_w + 5.0, cy - count_g.size().y / 2.0), count_g, MUTED);
+    clicked
 }
 
 /// Section title inside a tab (Fluent style): colored dot + "Title · n" + hint.
