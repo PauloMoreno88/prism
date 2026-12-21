@@ -438,6 +438,15 @@ pub fn open_url(url: &str) -> Result<(), String> {
     if !is_allowed_url(url) {
         return Err("URL bloqueada".to_string());
     }
+    shell_open(url)
+}
+
+/// Opens a vault note in Obsidian; the names are percent-encoded, so only this link shape gets out.
+pub fn open_note(vault: &str, target: &str) -> Result<(), String> {
+    shell_open(&crate::hub::note_url(vault, target))
+}
+
+fn shell_open(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -459,11 +468,12 @@ pub fn open_url(url: &str) -> Result<(), String> {
         if res as isize > 32 {
             Ok(())
         } else {
-            Err(format!("falha ao abrir o navegador (código {})", res as isize))
+            Err(format!("falha ao abrir o link (código {})", res as isize))
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = url;
         Err("não suportado neste sistema".to_string())
     }
 }

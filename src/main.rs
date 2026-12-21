@@ -5,6 +5,7 @@ mod clickup;
 mod config;
 mod github;
 mod home;
+mod hub;
 mod links;
 mod model;
 mod platform;

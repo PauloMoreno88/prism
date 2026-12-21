@@ -5,7 +5,7 @@
 <h1 align="center">Prism</h1>
 
 <p align="center">
-  Your GitHub pull requests, ClickUp tasks and daily reminders, one click away on the Windows taskbar.
+  Your GitHub pull requests, ClickUp tasks, daily reminders and work summary, one click away on the Windows taskbar.
 </p>
 
 ---
@@ -42,6 +42,10 @@ The **Lembretes** system keeps recurring reminders such as *Beber água, every 1
 
 If you skip one, the next interval accumulates it: the card and the notification ask for *Faça 2x: Beber água*. On the card, **✓ Feito** clears everything accumulated, **Adiar** snoozes for 5m, 10m, 30m or 1h, and **Descartar** zeroes it without marking it done (**Descartar tudo** does it for every reminder). The notification has the same **Feito** / **Adiar** buttons; it stays on screen until you act, because Windows only delivers those clicks while it is on screen. Nothing fires while Prism is closed or the switch is off, and intervals missed meanwhile are not counted; what was already pending is kept in `%APPDATA%\Prism\reminders.json` until you clear it.
 
+### Developer Hub (optional)
+
+The **Hub** system reads a local Obsidian vault (default `%USERPROFILE%\Developer-Brain`, changed in **Settings › Hub**) and never writes to it. **Daily** shows the work summary of each day, with ‹ › between days and links to PRs and notes; **Pessoal** lists commits and PRs of personal repositories; **Saúde** shows the last run of the daily task and the notes that need care (orphans, broken links, missing from the index, stale projects). The files are written by the vault's own scheduled task; the expected layout is in `docs/SPEC-hub.md`.
+
 Click a PR to open it in your browser. Click outside the panel and it tucks back into the taskbar; `Esc` goes back to the Home, and on the Home it hides the panel.
 
 ### Home
@@ -51,6 +55,7 @@ Prism opens on a **Home** with one card per system, so the most important things
 | Card | What it shows |
 |---|---|
 | **Lembretes** | On top while something is pending, with **✓ Feito** and **Adiar** right there; otherwise one "tudo em dia · próximo às HH:MM" line at the end |
+| **Hub** | The day in one sentence, how many items are pending, and a warning when a weekday's daily was not generated |
 | **GitHub** | Tiles for reviews waiting for you (drafts excluded), your PRs with changes requested or conflicts, and open threads; the 3 most urgent PRs |
 | **ClickUp** | Overdue, due today and due this week; a bar of tasks per stage; the 3 tasks due first |
 
@@ -59,7 +64,7 @@ Click a card's title (or a tile) to open that system; `‹ Início` or `Esc` bri
 ## Highlights
 
 - **Native and light** — Rust + [egui](https://github.com/emilk/egui), no WebView. ~5 MB executable, ~1 MB resident memory while hidden.
-- **Read-only and safe** — only GraphQL *queries* are sent to `api.github.com` and only `GET` requests to `api.clickup.com`; tokens are never written to files or logs; only `https://github.com/` and `https://app.clickup.com/` links are opened.
+- **Read-only and safe** — only GraphQL *queries* are sent to `api.github.com` and only `GET` requests to `api.clickup.com`; tokens are never written to files or logs; only `https://github.com/` and `https://app.clickup.com/` links are opened, plus `obsidian://open` links built by the app for notes of your vault.
 - **No extra login** — reuses your [GitHub CLI](https://cli.github.com/) session (`gh auth token`), with `GITHUB_TOKEN` as a fallback.
 - **You choose the repos** — pick which repositories to watch in the settings screen.
 - **Windows 11 look** — translucent acrylic panel with rounded corners, PRs as cards, GitHub accent colors.
