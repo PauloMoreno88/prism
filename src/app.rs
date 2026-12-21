@@ -4,6 +4,7 @@ use crate::clickup::{self, Task};
 use crate::links::{Alert, Links, PrState as LinkState};
 use crate::home;
 use crate::config::{Config, Source};
+use crate::hub;
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
 use crate::reminders::{self, Reminder, Reminders};
@@ -135,6 +136,15 @@ enum Page {
     Repos,
     Ai,
     ClickUp,
+    Hub,
+}
+
+/// Tabs of the Hub system (docs/SPEC-hub.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubTab {
+    Daily,
+    Personal,
+    Health,
 }
 
 enum SettingsAction {
@@ -156,9 +166,9 @@ pub struct GhApp {
 
     /// System shown; None = the Home (not persisted: every launch opens the Home, H1).
     view: Option<Source>,
-    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp];
+    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp, Hub];
     /// None restarts it from zero on the next frame.
-    anim: [Option<f64>; 3],
+    anim: [Option<f64>; 4],
     /// Some = settings screen is shown instead of the list.
     settings: Option<Settings>,
     repos: Option<Vec<RepoInfo>>,
@@ -189,6 +199,17 @@ pub struct GhApp {
     tasks_error: Option<String>,
     has_token: bool,
     teams: Option<Result<Vec<clickup::Team>, String>>,
+
+    /// Hub side (docs/SPEC-hub.md): last read of the vault files; None until the first one.
+    hub: Option<Result<hub::Hub, String>>,
+    hub_loading: bool,
+    hub_tx: Sender<Result<hub::Hub, String>>,
+    hub_rx: Receiver<Result<hub::Hub, String>>,
+    hub_tab: HubTab,
+    /// Day shown in the Daily tab (index in `Hub::days`, 0 = newest).
+    hub_day: usize,
+    /// To wake the UI from the file-reading thread.
+    ctx: egui::Context,
 
     /// Lembretes side (docs/SPEC-reminders.md): reminders and their state (persisted).
     reminders: Reminders,
@@ -262,6 +283,7 @@ impl GhApp {
         setup_fonts(&cc.egui_ctx);
 
         let (review_tx, review_rx) = mpsc::channel();
+        let (hub_tx, hub_rx) = mpsc::channel();
         let has_token = platform::read_secret(clickup::CRED_TARGET).is_some();
 
         // Reminders start from zero at every launch (Q6), with the global switch on (R2).
@@ -300,7 +322,7 @@ impl GhApp {
             error: None,
             tab: Tab::Mine,
             view: None,
-            anim: [None; 3],
+            anim: [None; 4],
             settings: None,
             repos: None,
             repos_loading: false,
@@ -320,6 +342,13 @@ impl GhApp {
             tasks_loading: has_token,
             tasks_error: None,
             teams: None,
+            hub: None,
+            hub_loading: false,
+            hub_tx,
+            hub_rx,
+            hub_tab: HubTab::Daily,
+            hub_day: 0,
+            ctx: cc.egui_ctx.clone(),
             reminders: rems,
             rem_on: true,
             rem_form: None,
@@ -358,6 +387,7 @@ impl GhApp {
         if app.config.repos.is_empty() {
             app.open_settings();
         }
+        app.load_hub();
         // Resume what was pending when the app closed: the queue, and watching running reviews.
         let now = unix_now();
         let mut queued: Vec<(i64, String)> =
@@ -400,6 +430,22 @@ impl GhApp {
         }
     }
 
+    /// Reads the vault files off the UI thread (D6).
+    fn load_hub(&mut self) {
+        if self.hub_loading {
+            return;
+        }
+        self.hub_loading = true;
+        let (tx, ctx, path) = (self.hub_tx.clone(), self.ctx.clone(), self.config.hub.path());
+        let started = std::thread::Builder::new().name("hub".into()).spawn(move || {
+            let _ = tx.send(hub::load(&path));
+            ctx.request_repaint();
+        });
+        if started.is_err() {
+            self.hub_loading = false;
+        }
+    }
+
     fn open_settings(&mut self) {
         self.open_settings_at(Page::Repos);
     }
@@ -426,7 +472,7 @@ impl GhApp {
     fn set_view(&mut self, view: Option<Source>) {
         if self.view != view {
             self.view = view;
-            self.anim = [None; 3];
+            self.anim = [None; 4];
             self.selecting = false;
             self.picker = None;
             self.rem_confirm = false;
@@ -696,6 +742,13 @@ impl GhApp {
     }
 
     fn drain_events(&mut self) {
+        while let Ok(h) = self.hub_rx.try_recv() {
+            // Keep an older day on screen when a newer daily arrives.
+            let shown = self.hub_days().get(self.hub_day).map(|d| d.date.clone()).filter(|_| self.hub_day > 0);
+            self.hub_loading = false;
+            self.hub = Some(h);
+            self.hub_day = shown.and_then(|d| self.hub_days().iter().position(|x| x.date == d)).unwrap_or(0);
+        }
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 Event::Loading => self.loading = true,
@@ -801,6 +854,7 @@ impl GhApp {
         if stale || self.tasks_error.is_some() {
             self.refresh_tasks();
         }
+        self.load_hub();
     }
 
     // ------------------------------------------------------------------ UI
@@ -838,13 +892,14 @@ impl GhApp {
                     }
                 }
                 // Home: both fetched systems at once (H2).
-                let (gh, cu) = match self.view {
-                    None => (true, self.has_token),
-                    Some(Source::GitHub) => (true, false),
-                    Some(Source::ClickUp) => (false, true),
-                    Some(Source::Reminders) => (false, false),
+                let (gh, cu, hub) = match self.view {
+                    None => (true, self.has_token, true),
+                    Some(Source::GitHub) => (true, false, false),
+                    Some(Source::ClickUp) => (false, true, false),
+                    Some(Source::Reminders) => (false, false, false),
+                    Some(Source::Hub) => (false, false, true),
                 };
-                if !gh && !cu {
+                if !gh && !cu && !hub {
                     // Nothing to fetch.
                 } else if (gh && self.loading) || (cu && self.tasks_loading) {
                     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
@@ -855,6 +910,9 @@ impl GhApp {
                     }
                     if cu {
                         self.refresh_tasks();
+                    }
+                    if hub {
+                        self.load_hub();
                     }
                 }
             });
@@ -867,7 +925,7 @@ impl GhApp {
         };
         let status = match (loading, fetched) {
             // Each Home card shows its own update time.
-            _ if source.is_none() => String::new(),
+            _ if source.is_none() || source == Some(Source::Hub) => String::new(),
             _ if source == Some(Source::Reminders) => match (self.rem_on, self.reminders.next_deadline()) {
                 (false, _) => "Lembretes desligados".to_owned(),
                 (true, Some(at)) => format!("Ligado · próximo às {}", hhmm(at)),
@@ -924,6 +982,18 @@ impl GhApp {
             });
         } else if self.settings.is_none() && source == Some(Source::ClickUp) && self.has_token && self.sprint.is_some() {
             self.clickup_tabs_ui(ui);
+        } else if self.settings.is_none() && source == Some(Source::Hub) {
+            ui.add_space(4.0);
+            let pending = self.hub_days().first().map(hub::Day::pending);
+            let issues = self.hub.as_ref().and_then(|h| h.as_ref().ok()?.health.as_ref()).map(hub::Health::total);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                for (tab, label, n) in [(HubTab::Daily, "Daily", pending), (HubTab::Personal, "Pessoal", None), (HubTab::Health, "Saúde", issues)] {
+                    if tab_button(ui, label, n.filter(|n| *n > 0), self.hub_tab == tab).clicked() {
+                        self.hub_tab = tab;
+                    }
+                }
+            });
         } else {
             ui.add_space(8.0);
         }
@@ -1646,6 +1716,62 @@ impl GhApp {
         open
     }
 
+    fn hub_days(&self) -> &[hub::Day] {
+        match &self.hub {
+            Some(Ok(h)) => &h.days,
+            _ => &[],
+        }
+    }
+
+    /// Hub system (docs/SPEC-hub.md D2–D5).
+    fn hub_ui(&mut self, ui: &mut Ui) {
+        let mut open: Option<HubOpen> = None;
+        let mut day = self.hub_day;
+        let (mut retry, mut setup) = (false, false);
+        match &self.hub {
+            None => {
+                centered(ui, |ui| ui.label(RichText::new("Carregando…").size(12.0).color(MUTED)));
+            }
+            Some(Err(e)) => centered(ui, |ui| {
+                ui.set_max_width(ui.available_width() - 2.0 * PAD_X);
+                ui.label(RichText::new(e).size(13.0).color(DANGER));
+                ui.add_space(8.0);
+                retry = ui.button("Tentar novamente").clicked();
+                setup = ui.button("Configurar").clicked();
+            }),
+            Some(Ok(h)) => {
+                ScrollArea::vertical().id_salt(("hub", self.hub_tab as u8, day)).auto_shrink([false, false]).show(ui, |ui| {
+                    Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for w in &h.warnings {
+                            ui.label(RichText::new(w).size(12.0).color(DANGER));
+                        }
+                        open = match self.hub_tab {
+                            HubTab::Daily => hub_daily_ui(ui, &h.days, &mut day),
+                            HubTab::Personal => hub_personal_ui(ui, h.personal.as_ref()),
+                            HubTab::Health => hub_health_ui(ui, h.health.as_ref(), h.run.as_ref()),
+                        };
+                    });
+                });
+            }
+        }
+        self.hub_day = day;
+        let opened = match open {
+            Some(HubOpen::Url(u)) => platform::open_url(&u),
+            Some(HubOpen::Note(n)) => platform::open_note(&self.config.hub.name(), &n),
+            None => Ok(()),
+        };
+        if let Err(e) = opened {
+            self.notice = Some((e, self.time + 5.0));
+        }
+        if retry {
+            self.load_hub();
+        }
+        if setup {
+            self.open_settings_at(Page::Hub);
+        }
+    }
+
     /// Home (docs/SPEC-home.md): one dashboard card per system (H4–H10).
     fn home_ui(&mut self, ui: &mut Ui) {
         let now = unix_now();
@@ -1666,7 +1792,7 @@ impl GhApp {
             egui::emath::easing::cubic_out(x)
         };
         // Order on screen sets the stagger (Lembretes first only when pending).
-        let (d_rem, d_gh, d_cu) = if pending.is_empty() { (0.24, 0.0, 0.12) } else { (0.0, 0.12, 0.24) };
+        let (d_rem, d_hub, d_gh, d_cu) = if pending.is_empty() { (0.36, 0.0, 0.12, 0.24) } else { (0.0, 0.12, 0.24, 0.36) };
         let next = if self.rem_on {
             self.reminders.next_deadline().map_or("ligado".to_owned(), |t| format!("próximo às {}", hhmm(t)))
         } else {
@@ -1689,6 +1815,44 @@ impl GhApp {
                 if hit {
                     go = Some((Source::Reminders, None));
                 }
+            }
+
+            // Hub (SPEC-hub D1, D5).
+            let day = self.hub_days().first();
+            let meta = day.map_or(String::new(), |d| format!("daily de {}", hub::br_date(&d.date).get(..5).unwrap_or_default()));
+            let fade = ease(3, d_hub, 0.35);
+            let (hit, ()) = dash_card(ui, "Hub", &meta, fade, |ui| {
+                let days = match &self.hub {
+                    None => return loading_line(ui),
+                    Some(Err(e)) => {
+                        if setup_line(ui, "Hub não encontrado", "Configurar") {
+                            settings = Some(Page::Hub);
+                        }
+                        ui.add(egui::Label::new(RichText::new(e).size(11.5).color(MUTED)).truncate()).on_hover_text(e);
+                        return;
+                    }
+                    Some(Ok(h)) => &h.days,
+                };
+                let today = hub::local_day(now, &platform::local_datetime(now));
+                if today.is_some_and(|t| hub::missing_today(days, &t)) {
+                    ui.label(RichText::new("A daily de hoje ainda não foi gerada").size(12.0).color(ATTENTION));
+                }
+                let Some(d) = day else {
+                    ui.label(RichText::new("Nenhuma daily ainda.").size(12.0).color(MUTED));
+                    return;
+                };
+                let s = d.sentence();
+                let job = elided_job(s.clone(), FontId::proportional(12.5), TEXT, ui.available_width(), 3);
+                ui.label(job).on_hover_text(s);
+                let (txt, col) = match d.pending() {
+                    0 => ("sem pendências".to_owned(), MUTED),
+                    1 => ("1 pendência".to_owned(), ATTENTION),
+                    n => (format!("{n} pendências"), ATTENTION),
+                };
+                ui.label(RichText::new(txt).size(12.0).color(col));
+            });
+            if hit {
+                go = Some((Source::Hub, None));
             }
 
             // GitHub (H5, H8, H9).
@@ -2072,7 +2236,7 @@ impl GhApp {
             // Page switch: repositories | AI review.
             Frame::new().inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 8, bottom: 0 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp")] {
+                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp"), (Page::Hub, "Hub")] {
                         let on = s.page == page;
                         let color = if on { TEXT } else { MUTED };
                         let r = ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(color)).sense(Sense::click()));
@@ -2093,6 +2257,10 @@ impl GhApp {
                 Page::ClickUp => {
                     let stages = self.tasks.as_ref().map_or(&[][..], |t| &t.stages[..]);
                     return clickup_settings_ui(ui, s, self.has_token, self.teams.as_ref(), stages);
+                }
+                Page::Hub => {
+                    hub_settings_ui(ui, &mut s.draft.hub);
+                    return;
                 }
                 Page::Repos => {}
             }
@@ -2219,7 +2387,7 @@ impl eframe::App for GhApp {
             // From a toast the cursor is on the toast, not on our taskbar button.
             let at = if std::mem::take(&mut self.toast_open) { None } else { platform::cursor_pos() };
             self.reposition(ctx, at);
-            self.anim = [None; 3];
+            self.anim = [None; 4];
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -2286,6 +2454,7 @@ impl eframe::App for GhApp {
                     // Saved as the list from now on (the legacy field is never written).
                     c.merge_stages = c.merged_stages();
                     c.merge_stage.clear();
+                    s.draft.hub.vault = s.draft.hub.vault.trim().to_owned();
                     let token = s.token.trim().to_owned();
                     let stored = if s.remove_token {
                         platform::delete_secret(clickup::CRED_TARGET);
@@ -2303,7 +2472,12 @@ impl eframe::App for GhApp {
                                 self.tasks_error = None;
                             }
                             self.has_token = has_token;
+                            if s.draft.hub != self.config.hub {
+                                self.hub = None;
+                                self.hub_day = 0;
+                            }
                             self.config = s.draft.clone();
+                            self.load_hub();
                             self.others.clear();
                             self.relink();
                             self.error = None;
@@ -2327,6 +2501,7 @@ impl eframe::App for GhApp {
                     Some(Source::GitHub) => self.list_ui(ui),
                     Some(Source::ClickUp) => self.tasks_ui(ui),
                     Some(Source::Reminders) => self.reminders_ui(ui),
+                    Some(Source::Hub) => self.hub_ui(ui),
                 });
         }
 
@@ -2636,7 +2811,177 @@ fn source_name(s: Source) -> &'static str {
         Source::GitHub => "GitHub",
         Source::ClickUp => "ClickUp",
         Source::Reminders => "Lembretes",
+        Source::Hub => "Hub",
     }
+}
+
+/// What a click in the Hub opens.
+enum HubOpen {
+    Url(String),
+    Note(String),
+}
+
+/// One Markdown line of the daily: text, bold and links flowing together.
+fn hub_line(ui: &mut Ui, l: &hub::Line) -> Option<HubOpen> {
+    let mut open = None;
+    let (mark, color) = match l.kind {
+        hub::Kind::Heading => {
+            ui.add_space(6.0);
+            let t: String = l.spans.iter().map(hub::Span::label).collect();
+            ui.label(RichText::new(t).font(semibold(13.0)).color(TEXT));
+            return None;
+        }
+        hub::Kind::Bullet => ("•", TEXT),
+        hub::Kind::Task { done: false } => ("○", TEXT),
+        hub::Kind::Task { done: true } => ("✓", MUTED),
+        hub::Kind::Quote => ("", TEXT),
+        hub::Kind::Text => ("", MUTED),
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if !mark.is_empty() {
+            ui.label(RichText::new(mark).size(12.5).color(MUTED));
+        }
+        ui.vertical(|ui| {
+            // Set before the row starts: it gives the first line the height of the others.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                for s in &l.spans {
+                    match s {
+                        hub::Span::Text { text, bold } => {
+                            let font = if *bold { semibold(12.5) } else { FontId::proportional(12.5) };
+                            ui.label(RichText::new(text).font(font).color(color));
+                        }
+                        hub::Span::Url { label, url } => {
+                            if link_button(ui, label).on_hover_text(url).clicked() {
+                                open = Some(HubOpen::Url(url.clone()));
+                            }
+                        }
+                        hub::Span::Note { label, target } => {
+                            if link_button(ui, label).on_hover_text("Abrir no Obsidian").clicked() {
+                                open = Some(HubOpen::Note(target.clone()));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    });
+    open
+}
+
+/// Daily tab (D2): one day at a time; `day` moves between days that have a daily.
+fn hub_daily_ui(ui: &mut Ui, days: &[hub::Day], day: &mut usize) -> Option<HubOpen> {
+    let i = (*day).min(days.len().saturating_sub(1));
+    let Some(d) = days.get(i) else {
+        ui.label(RichText::new("Nenhuma daily ainda. Ela é gerada de segunda a sexta às 8h.").size(12.5).color(MUTED));
+        return None;
+    };
+    let mut open = None;
+    ui.horizontal(|ui| {
+        if ui.add_enabled(i + 1 < days.len(), egui::Button::new("‹")).on_hover_text("Daily anterior").clicked() {
+            *day = i + 1;
+        }
+        ui.label(RichText::new(hub::br_date(&d.date)).font(semibold(13.0)).color(TEXT));
+        if ui.add_enabled(i > 0, egui::Button::new("›")).on_hover_text("Daily seguinte").clicked() {
+            *day = i - 1;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if link_button(ui, "Abrir nota").clicked() {
+                open = Some(HubOpen::Note(format!("00-Hub/Daily/{}", d.date)));
+            }
+        });
+    });
+    for l in &d.lines {
+        open = hub_line(ui, l).or(open);
+    }
+    open
+}
+
+/// `AAAA-MM-DD HH:MM` -> `DD/MM/AAAA HH:MM`.
+fn hub_stamp(s: &str) -> String {
+    format!("{} {}", hub::br_date(s.get(..10).unwrap_or_default()), s.get(11..).unwrap_or_default())
+}
+
+/// Pessoal tab (D3).
+fn hub_personal_ui(ui: &mut Ui, p: Option<&hub::Personal>) -> Option<HubOpen> {
+    let Some(p) = p else {
+        ui.label(RichText::new("Nenhuma coleta ainda.").size(12.5).color(MUTED));
+        return None;
+    };
+    let mut open = None;
+    ui.label(RichText::new(format!("{} a {}", hub::br_date(&p.from), hub::br_date(&p.to))).size(12.0).color(MUTED));
+    if p.repos.is_empty() {
+        ui.label(RichText::new("Sem atividade nos projetos pessoais.").size(12.5).color(MUTED));
+    }
+    for (repo, a) in &p.repos {
+        ui.add_space(6.0);
+        ui.label(RichText::new(repo.split('/').next_back().unwrap_or(repo)).font(semibold(13.0)).color(TEXT));
+        for (kind, prs) in [("PR", &a.prs), ("revisão", &a.reviews)] {
+            for x in prs {
+                if mini_row(ui, &format!("{kind} #{} · {}", x.numero, x.state()), &x.titulo, TEXT) {
+                    open = Some(HubOpen::Url(x.url.clone()));
+                }
+            }
+        }
+        if !a.commits.is_empty() {
+            let n = a.commits.len();
+            ui.label(RichText::new(if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") }).size(11.5).color(MUTED));
+        }
+        for c in &a.commits {
+            ui.add(egui::Label::new(RichText::new(&c.assunto).size(12.5).color(TEXT)).truncate())
+                .on_hover_text(format!("{} · {}", hub_stamp(&c.quando), c.assunto));
+        }
+    }
+    open
+}
+
+/// Saúde tab (D4).
+fn hub_health_ui(ui: &mut Ui, h: Option<&hub::Health>, run: Option<&hub::Run>) -> Option<HubOpen> {
+    let mut open = None;
+    ui.label(RichText::new("Última execução da daily").font(semibold(13.0)).color(TEXT));
+    let (txt, col) = match run {
+        Some(r) => (format!("{} · {}", hub_stamp(&r.at), r.text), if r.failed { DANGER } else { MUTED }),
+        None => ("Ainda não rodou.".to_owned(), MUTED),
+    };
+    ui.label(RichText::new(txt).size(12.0).color(col));
+    ui.add_space(8.0);
+    let Some(h) = h else {
+        ui.label(RichText::new("O vault ainda não foi verificado.").size(12.0).color(MUTED));
+        return None;
+    };
+    ui.label(RichText::new("Notas do vault").font(semibold(13.0)).color(TEXT));
+    ui.label(RichText::new(format!("Verificado em {}", hub_stamp(&h.em))).size(12.0).color(MUTED));
+    for (title, items) in [
+        ("Notas órfãs", &h.orfas),
+        ("Links quebrados", &h.links_quebrados),
+        ("Fora do índice", &h.fora_do_indice),
+        ("Projetos desatualizados", &h.projetos_desatualizados),
+    ] {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(12.5).color(TEXT));
+            let c = if items.is_empty() { OPEN } else { ATTENTION };
+            ui.label(RichText::new(items.len().to_string()).font(semibold(12.5)).color(c));
+        });
+        for x in items {
+            // Broken links come as `nota.md -> alvo`; the note is what can be opened.
+            let note = x.split(" -> ").next().unwrap_or(x).trim_end_matches(".md");
+            if link_button(ui, x).on_hover_text("Abrir no Obsidian").clicked() {
+                open = Some(HubOpen::Note(note.to_owned()));
+            }
+        }
+    }
+    open
+}
+
+fn hub_settings_ui(ui: &mut Ui, c: &mut hub::HubConfig) {
+    Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 10)).show(ui, |ui| {
+        ui.label(RichText::new("Pasta do vault").size(13.0).color(TEXT));
+        let default = hub::HubConfig::default().path().display().to_string();
+        ui.add(egui::TextEdit::singleline(&mut c.vault).hint_text(default).desired_width(f32::INFINITY));
+        ui.label(RichText::new("Vazio usa a pasta padrão. O Prism só lê os arquivos.").size(12.0).color(MUTED));
+    });
 }
 
 /// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.

@@ -16,6 +16,8 @@ pub struct Config {
     pub review: crate::review::ReviewConfig,
     /// ClickUp side (the token is in the Credential Manager, not here).
     pub clickup: crate::clickup::ClickUpConfig,
+    /// Developer Hub vault.
+    pub hub: crate::hub::HubConfig,
 }
 
 /// A system of the panel, opened from the Home (H1).
@@ -24,6 +26,7 @@ pub enum Source {
     GitHub,
     ClickUp,
     Reminders,
+    Hub,
 }
 
 impl Default for Config {
@@ -34,6 +37,7 @@ impl Default for Config {
             group_order: Vec::new(),
             review: Default::default(),
             clickup: Default::default(),
+            hub: Default::default(),
         }
     }
 }
