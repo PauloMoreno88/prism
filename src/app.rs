@@ -5,6 +5,7 @@ use crate::links::{Alert, Links, PrState as LinkState};
 use crate::home;
 use crate::config::{Config, Source};
 use crate::hub;
+use crate::youtube;
 use crate::model::{Command, Decision, Event, PullRequest, RepoInfo, Snapshot};
 use crate::platform;
 use crate::reminders::{self, Reminder, Reminders};
@@ -137,6 +138,7 @@ enum Page {
     Ai,
     ClickUp,
     Hub,
+    YouTube,
 }
 
 /// Tabs of the Hub system (docs/SPEC-hub.md).
@@ -166,9 +168,9 @@ pub struct GhApp {
 
     /// System shown; None = the Home (not persisted: every launch opens the Home, H1).
     view: Option<Source>,
-    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp, Hub];
+    /// Home entrance animation start per card (`input.time`) [Lembretes, GitHub, ClickUp, Hub, YouTube];
     /// None restarts it from zero on the next frame.
-    anim: [Option<f64>; 4],
+    anim: [Option<f64>; 5],
     /// Some = settings screen is shown instead of the list.
     settings: Option<Settings>,
     repos: Option<Vec<RepoInfo>>,
@@ -206,6 +208,20 @@ pub struct GhApp {
     hub_tx: Sender<Result<hub::Hub, String>>,
     hub_rx: Receiver<Result<hub::Hub, String>>,
     hub_tab: HubTab,
+    /// YouTube side (docs/SPEC-youtube.md): last read of the bot's files; None until the first one.
+    youtube: Option<Result<youtube::Youtube, String>>,
+    yt_loading: bool,
+    yt_tx: Sender<Result<youtube::Youtube, String>>,
+    yt_rx: Receiver<Result<youtube::Youtube, String>>,
+    /// `input.time` of the last read, for the 5 min reload (Y8).
+    yt_loaded_at: f64,
+    /// Schedule switch (Y5): last status and a command in flight.
+    yt_schedule: Option<Result<youtube::Schedule, String>>,
+    yt_schedule_busy: bool,
+    yt_schedule_tx: Sender<Result<youtube::Schedule, String>>,
+    yt_schedule_rx: Receiver<Result<youtube::Schedule, String>>,
+    /// "Copiado!" feedback (Y3): (package id:field, until `input.time`).
+    yt_copied: Option<(String, f64)>,
     /// Day shown in the Daily tab (index in `Hub::days`, 0 = newest).
     hub_day: usize,
     /// To wake the UI from the file-reading thread.
@@ -284,6 +300,8 @@ impl GhApp {
 
         let (review_tx, review_rx) = mpsc::channel();
         let (hub_tx, hub_rx) = mpsc::channel();
+        let (yt_tx, yt_rx) = mpsc::channel();
+        let (yt_schedule_tx, yt_schedule_rx) = mpsc::channel();
         let has_token = platform::read_secret(clickup::CRED_TARGET).is_some();
 
         // Reminders start from zero at every launch (Q6), with the global switch on (R2).
@@ -322,7 +340,7 @@ impl GhApp {
             error: None,
             tab: Tab::Mine,
             view: None,
-            anim: [None; 4],
+            anim: [None; 5],
             settings: None,
             repos: None,
             repos_loading: false,
@@ -347,6 +365,16 @@ impl GhApp {
             hub_tx,
             hub_rx,
             hub_tab: HubTab::Daily,
+            youtube: None,
+            yt_loading: false,
+            yt_tx,
+            yt_rx,
+            yt_loaded_at: 0.0,
+            yt_schedule: None,
+            yt_schedule_busy: false,
+            yt_schedule_tx,
+            yt_schedule_rx,
+            yt_copied: None,
             hub_day: 0,
             ctx: cc.egui_ctx.clone(),
             reminders: rems,
@@ -388,6 +416,8 @@ impl GhApp {
             app.open_settings();
         }
         app.load_hub();
+        app.load_youtube();
+        app.load_schedule("status");
         // Resume what was pending when the app closed: the queue, and watching running reviews.
         let now = unix_now();
         let mut queued: Vec<(i64, String)> =
@@ -446,6 +476,39 @@ impl GhApp {
         }
     }
 
+    /// Reads the bot's files off the UI thread (Y8).
+    fn load_youtube(&mut self) {
+        if self.yt_loading {
+            return;
+        }
+        self.yt_loading = true;
+        self.yt_loaded_at = self.time;
+        let (tx, ctx, cfg) = (self.yt_tx.clone(), self.ctx.clone(), self.config.youtube.clone());
+        let started = std::thread::Builder::new().name("youtube".into()).spawn(move || {
+            let _ = tx.send(youtube::load(&cfg));
+            ctx.request_repaint();
+        });
+        if started.is_err() {
+            self.yt_loading = false;
+        }
+    }
+
+    /// Runs the bot's `agendar <sub>` off the UI thread (Y5). One command at a time.
+    fn load_schedule(&mut self, sub: &'static str) {
+        if self.yt_schedule_busy {
+            return;
+        }
+        self.yt_schedule_busy = true;
+        let (tx, ctx, cfg) = (self.yt_schedule_tx.clone(), self.ctx.clone(), self.config.youtube.clone());
+        let started = std::thread::Builder::new().name("youtube-agenda".into()).spawn(move || {
+            let _ = tx.send(youtube::schedule(&cfg, sub));
+            ctx.request_repaint();
+        });
+        if started.is_err() {
+            self.yt_schedule_busy = false;
+        }
+    }
+
     fn open_settings(&mut self) {
         self.open_settings_at(Page::Repos);
     }
@@ -472,7 +535,7 @@ impl GhApp {
     fn set_view(&mut self, view: Option<Source>) {
         if self.view != view {
             self.view = view;
-            self.anim = [None; 4];
+            self.anim = [None; 5];
             self.selecting = false;
             self.picker = None;
             self.rem_confirm = false;
@@ -742,6 +805,18 @@ impl GhApp {
     }
 
     fn drain_events(&mut self) {
+        while let Ok(y) = self.yt_rx.try_recv() {
+            self.yt_loading = false;
+            self.youtube = Some(y);
+        }
+        while let Ok(s) = self.yt_schedule_rx.try_recv() {
+            self.yt_schedule_busy = false;
+            self.yt_schedule = Some(s);
+        }
+        // Y8: the bot writes packages during the night; reread every 5 min.
+        if self.time - self.yt_loaded_at > 300.0 {
+            self.load_youtube();
+        }
         while let Ok(h) = self.hub_rx.try_recv() {
             // Keep an older day on screen when a newer daily arrives.
             let shown = self.hub_days().get(self.hub_day).map(|d| d.date.clone()).filter(|_| self.hub_day > 0);
@@ -855,6 +930,8 @@ impl GhApp {
             self.refresh_tasks();
         }
         self.load_hub();
+        self.load_youtube();
+        self.load_schedule("status");
     }
 
     // ------------------------------------------------------------------ UI
@@ -897,7 +974,7 @@ impl GhApp {
                     Some(Source::GitHub) => (true, false, false),
                     Some(Source::ClickUp) => (false, true, false),
                     Some(Source::Reminders) => (false, false, false),
-                    Some(Source::Hub) => (false, false, true),
+                    Some(Source::Hub) | Some(Source::YouTube) => (false, false, true),
                 };
                 if !gh && !cu && !hub {
                     // Nothing to fetch.
@@ -913,6 +990,8 @@ impl GhApp {
                     }
                     if hub {
                         self.load_hub();
+                        self.load_youtube();
+                        self.load_schedule("status");
                     }
                 }
             });
@@ -925,7 +1004,7 @@ impl GhApp {
         };
         let status = match (loading, fetched) {
             // Each Home card shows its own update time.
-            _ if source.is_none() || source == Some(Source::Hub) => String::new(),
+            _ if source.is_none() || source == Some(Source::Hub) || source == Some(Source::YouTube) => String::new(),
             _ if source == Some(Source::Reminders) => match (self.rem_on, self.reminders.next_deadline()) {
                 (false, _) => "Lembretes desligados".to_owned(),
                 (true, Some(at)) => format!("Ligado · próximo às {}", hhmm(at)),
@@ -1772,6 +1851,103 @@ impl GhApp {
         }
     }
 
+    /// YouTube system (docs/SPEC-youtube.md Y2–Y7).
+    fn youtube_ui(&mut self, ui: &mut Ui) {
+        let mut act: Option<YtAction> = None;
+        let (mut retry, mut setup) = (false, false);
+        let now = self.time;
+        let copied = self.yt_copied.as_ref().filter(|(_, until)| now < *until).map(|(k, _)| k.clone());
+        let schedule = self.yt_schedule.clone();
+        let busy = self.yt_schedule_busy;
+        match &self.youtube {
+            None => {
+                centered(ui, |ui| ui.label(RichText::new("Carregando…").size(12.0).color(MUTED)));
+            }
+            Some(Err(e)) => centered(ui, |ui| {
+                ui.set_max_width(ui.available_width() - 2.0 * PAD_X);
+                ui.label(RichText::new(e).size(13.0).color(DANGER));
+                ui.add_space(8.0);
+                retry = ui.button("Tentar novamente").clicked();
+                setup = ui.button("Configurar").clicked();
+            }),
+            Some(Ok(y)) => {
+                ScrollArea::vertical().id_salt("youtube").auto_shrink([false, false]).show(ui, |ui| {
+                    Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if let Some(a) = yt_schedule_ui(ui, schedule.as_ref(), busy) {
+                            act = Some(a);
+                        }
+                        if let Some(r) = &y.last_run {
+                            yt_last_run_ui(ui, r, &mut act);
+                        }
+                        for w in &y.warnings {
+                            ui.label(RichText::new(w).size(12.0).color(DANGER));
+                        }
+                        ui.add_space(4.0);
+                        if y.ready.is_empty() {
+                            ui.label(RichText::new("Nenhum vídeo pronto para subir.").size(12.5).color(MUTED));
+                        }
+                        for p in &y.ready {
+                            if let Some(a) = yt_package_card(ui, p, copied.as_deref()) {
+                                act = Some(a);
+                            }
+                        }
+                        if !y.uploaded.is_empty() {
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(RichText::new(format!("Subidos ({})", y.uploaded.len())).size(12.5).color(MUTED))
+                                .id_salt("yt-subidos")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for p in &y.uploaded {
+                                        let when = p.subido_em.as_deref().map(yt_time).unwrap_or_default();
+                                        let meta = format!("{} · {} · subido {when}", p.canal, p.data_calendario);
+                                        if mini_row(ui, &meta, &p.titulo, MUTED) {
+                                            act = Some(YtAction::Reveal(p.thumbnail_path()));
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                });
+            }
+        }
+        if retry {
+            self.load_youtube();
+        }
+        if setup {
+            self.open_settings_at(Page::YouTube);
+        }
+        let Some(a) = act else { return };
+        let result = match a {
+            YtAction::Copy(key, text) => {
+                ui.ctx().copy_text(text);
+                self.yt_copied = Some((key, now + 1.5));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+                Ok(())
+            }
+            YtAction::Reveal(path) => youtube::reveal(&path),
+            YtAction::Open(path) => youtube::open(&path),
+            YtAction::Uploaded(dir, id) => {
+                let at = youtube::iso_utc(unix_now());
+                let calendar = self.youtube.as_ref().and_then(|y| y.as_ref().ok()?.paths.as_ref()).map(|p| p.calendar.clone());
+                let r = youtube::mark_uploaded(&dir, &at).and_then(|()| match calendar {
+                    Some(c) => youtube::mark_calendar(&c, &id).map_err(|e| format!("Pacote marcado, mas o calendário não: {e}")),
+                    None => Ok(()),
+                });
+                self.load_youtube();
+                r
+            }
+            YtAction::Schedule(on) => {
+                self.load_schedule(if on { "ligar" } else { "desligar" });
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            self.notice = Some((e, self.time + 6.0));
+        }
+    }
+
     /// Home (docs/SPEC-home.md): one dashboard card per system (H4–H10).
     fn home_ui(&mut self, ui: &mut Ui) {
         let now = unix_now();
@@ -1853,6 +2029,45 @@ impl GhApp {
             });
             if hit {
                 go = Some((Source::Hub, None));
+            }
+
+            // YouTube (SPEC-youtube Y1, Y7).
+            let meta = match &self.yt_schedule {
+                Some(Ok(s)) if s.ligado => "02:00 ligado".to_owned(),
+                Some(Ok(_)) => "02:00 desligado".to_owned(),
+                _ => String::new(),
+            };
+            let fade = ease(4, d_hub + 0.06, 0.35);
+            let (hit, ()) = dash_card(ui, "YouTube", &meta, fade, |ui| {
+                let y = match &self.youtube {
+                    None => return loading_line(ui),
+                    Some(Err(e)) => {
+                        if setup_line(ui, "Bot de vídeos não encontrado", "Configurar") {
+                            settings = Some(Page::YouTube);
+                        }
+                        ui.add(egui::Label::new(RichText::new(e).size(11.5).color(MUTED)).truncate()).on_hover_text(e);
+                        return;
+                    }
+                    Some(Ok(y)) => y,
+                };
+                let (txt, col) = match y.ready.len() {
+                    0 => ("Nenhum vídeo pronto para subir".to_owned(), MUTED),
+                    1 => ("1 vídeo pronto para subir".to_owned(), ACCENT),
+                    n => (format!("{n} vídeos prontos para subir"), ACCENT),
+                };
+                ui.label(RichText::new(txt).size(12.5).color(col));
+                if let Some(r) = y.last_run.as_ref().filter(|r| r.failed()) {
+                    let t = if r.resultado == "parcial" { "A última execução ficou parcial" } else { "A última execução falhou" };
+                    ui.label(RichText::new(t).size(12.0).color(DANGER));
+                }
+                for p in y.ready.iter().take(3) {
+                    if mini_row(ui, &format!("{} · {}", p.canal, p.data_calendario), &p.titulo, TEXT) {
+                        go = Some((Source::YouTube, None));
+                    }
+                }
+            });
+            if hit {
+                go = Some((Source::YouTube, None));
             }
 
             // GitHub (H5, H8, H9).
@@ -2236,7 +2451,7 @@ impl GhApp {
             // Page switch: repositories | AI review.
             Frame::new().inner_margin(Margin { left: PAD_X as i8, right: PAD_X as i8, top: 8, bottom: 0 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp"), (Page::Hub, "Hub")] {
+                    for (page, text) in [(Page::Repos, "Repositórios"), (Page::Ai, "Revisão com IA"), (Page::ClickUp, "ClickUp"), (Page::Hub, "Hub"), (Page::YouTube, "YouTube")] {
                         let on = s.page == page;
                         let color = if on { TEXT } else { MUTED };
                         let r = ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(color)).sense(Sense::click()));
@@ -2260,6 +2475,10 @@ impl GhApp {
                 }
                 Page::Hub => {
                     hub_settings_ui(ui, &mut s.draft.hub);
+                    return;
+                }
+                Page::YouTube => {
+                    youtube_settings_ui(ui, &mut s.draft.youtube);
                     return;
                 }
                 Page::Repos => {}
@@ -2387,7 +2606,7 @@ impl eframe::App for GhApp {
             // From a toast the cursor is on the toast, not on our taskbar button.
             let at = if std::mem::take(&mut self.toast_open) { None } else { platform::cursor_pos() };
             self.reposition(ctx, at);
-            self.anim = [None; 4];
+            self.anim = [None; 5];
             self.refresh_if_stale();
         }
         // Lost focus (clicked outside): hide, keeping the taskbar button.
@@ -2502,6 +2721,7 @@ impl eframe::App for GhApp {
                     Some(Source::ClickUp) => self.tasks_ui(ui),
                     Some(Source::Reminders) => self.reminders_ui(ui),
                     Some(Source::Hub) => self.hub_ui(ui),
+                    Some(Source::YouTube) => self.youtube_ui(ui),
                 });
         }
 
@@ -2812,6 +3032,7 @@ fn source_name(s: Source) -> &'static str {
         Source::ClickUp => "ClickUp",
         Source::Reminders => "Lembretes",
         Source::Hub => "Hub",
+        Source::YouTube => "YouTube",
     }
 }
 
@@ -2982,6 +3203,168 @@ fn hub_settings_ui(ui: &mut Ui, c: &mut hub::HubConfig) {
         ui.add(egui::TextEdit::singleline(&mut c.vault).hint_text(default).desired_width(f32::INFINITY));
         ui.label(RichText::new("Vazio usa a pasta padrão. O Prism só lê os arquivos.").size(12.0).color(MUTED));
     });
+}
+
+/// What a click in the YouTube system asked for.
+enum YtAction {
+    /// (key for the "Copiado!" feedback, text)
+    Copy(String, String),
+    Reveal(std::path::PathBuf),
+    Open(std::path::PathBuf),
+    /// (package folder, package id)
+    Uploaded(std::path::PathBuf, String),
+    Schedule(bool),
+}
+
+fn youtube_settings_ui(ui: &mut Ui, c: &mut youtube::YoutubeConfig) {
+    Frame::new().inner_margin(Margin::symmetric(PAD_X as i8, 10)).show(ui, |ui| {
+        ui.label(RichText::new("Pasta do bot de vídeos").size(13.0).color(TEXT));
+        let default = youtube::YoutubeConfig::default().bot_path().display().to_string();
+        ui.add(egui::TextEdit::singleline(&mut c.bot).hint_text(default).desired_width(f32::INFINITY));
+        ui.label(
+            RichText::new("Vazio usa a pasta padrão. A pasta dos pacotes e o calendário vêm do config/canais.json do bot.")
+                .size(12.0)
+                .color(MUTED),
+        );
+    });
+}
+
+/// Y5: the 02:00 switch and the next run.
+fn yt_schedule_ui(ui: &mut Ui, s: Option<&Result<youtube::Schedule, String>>, busy: bool) -> Option<YtAction> {
+    let mut act = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Rodar às 02:00").font(semibold(13.5)).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if busy {
+                let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                spinner(ui, rect, MUTED);
+            } else if let Some(Ok(sch)) = s {
+                let mut on = sch.ligado;
+                if toggle(ui, &mut on).changed() {
+                    act = Some(YtAction::Schedule(on));
+                }
+            }
+        });
+    });
+    let (txt, col) = match (busy, s) {
+        (true, _) => ("Atualizando o agendamento…".to_owned(), MUTED),
+        (false, None) => ("Consultando o agendamento…".to_owned(), MUTED),
+        (false, Some(Err(e))) => (format!("Agendamento: {e}"), DANGER),
+        (false, Some(Ok(sch))) if sch.ligado => (
+            sch.proxima.as_deref().map_or("Ligado".to_owned(), |p| format!("Ligado · próxima execução {}", yt_time(p))),
+            OPEN,
+        ),
+        (false, Some(Ok(_))) => ("Desligado: o bot não roda sozinho".to_owned(), MUTED),
+    };
+    ui.label(RichText::new(txt).size(12.0).color(col));
+    act
+}
+
+/// Y6: result of the last run, per channel, waits and the error trail.
+fn yt_last_run_ui(ui: &mut Ui, r: &youtube::LastRun, act: &mut Option<YtAction>) {
+    ui.add_space(4.0);
+    let (label, col) = match r.resultado.as_str() {
+        "ok" => ("tudo certo", OPEN),
+        "parcial" => ("parcial", ATTENTION),
+        "falhou" => ("falhou", DANGER),
+        "adiado" => ("adiada", ATTENTION),
+        other => (other, MUTED),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Última execução").font(semibold(13.0)).color(TEXT));
+        ui.label(RichText::new(label).size(12.5).color(col));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(yt_time(&r.fim)).size(11.5).color(MUTED));
+        });
+    });
+    for c in &r.canais {
+        let res = c.resultado.as_deref().or(c.etapa.as_deref()).unwrap_or("?");
+        let col = match c.resultado.as_deref() {
+            Some("ok") => OPEN,
+            Some("falhou") => DANGER,
+            Some(_) => ATTENTION,
+            None => MUTED,
+        };
+        let who = c.canal.clone().unwrap_or_else(|| c.lang.to_uppercase());
+        let mut line = format!("{who}: {res}");
+        if let Some(e) = &c.erro {
+            line.push_str(&format!(" — {}", e.lines().next().unwrap_or_default()));
+        }
+        ui.add(egui::Label::new(RichText::new(line).size(12.0).color(col)).truncate()).on_hover_text(c.erro.clone().unwrap_or_default());
+    }
+    for w in &r.esperas {
+        ui.label(RichText::new(format!("Esperou a franquia do Codex ({}) até {}", w.motivo, yt_time(&w.ate))).size(11.5).color(MUTED));
+    }
+    if r.erro.is_some() && !r.ultimas_acoes.is_empty() {
+        egui::CollapsingHeader::new(RichText::new("Últimas ações antes do erro").size(12.0).color(MUTED))
+            .id_salt("yt-acoes")
+            .default_open(false)
+            .show(ui, |ui| {
+                for a in &r.ultimas_acoes {
+                    let t = yt_time(&a.em);
+                    ui.add(egui::Label::new(RichText::new(format!("{t}  {}", a.texto.lines().next().unwrap_or_default())).size(11.5).color(MUTED)).truncate())
+                        .on_hover_text(&a.texto);
+                }
+                if let Some(c) = &r.captura
+                    && link_button(ui, "Abrir a captura do erro").clicked()
+                {
+                    *act = Some(YtAction::Open(std::path::PathBuf::from(c)));
+                }
+            });
+    }
+}
+
+/// Y2–Y4: one package with its copy buttons.
+fn yt_package_card(ui: &mut Ui, p: &youtube::Package, copied: Option<&str>) -> Option<YtAction> {
+    let mut act = None;
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_STROKE))
+        .corner_radius(CARD_R)
+        .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 })
+        .outer_margin(Margin::symmetric(0, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            ui.label(RichText::new(format!("{} · {} · {}", p.canal, p.lang.to_uppercase(), p.data_calendario)).size(11.5).color(MUTED));
+            ui.label(RichText::new(&p.titulo).font(semibold(13.5)).color(TEXT));
+            let ready = yt_time(&p.pronto_em);
+            ui.label(RichText::new(format!("{} · pronto em {ready}", p.duration())).size(11.5).color(MUTED));
+            for w in &p.avisos {
+                ui.label(RichText::new(w).size(11.5).color(ATTENTION));
+            }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let mut copy = |ui: &mut Ui, field: &str, label: &str, text: &str| {
+                    let key = format!("{}:{field}", p.id);
+                    let shown = if copied == Some(key.as_str()) { "Copiado!" } else { label };
+                    if ui.add(egui::Button::new(RichText::new(shown).size(12.0)).min_size(vec2(0.0, 24.0))).clicked() {
+                        act = Some(YtAction::Copy(key, text.to_owned()));
+                    }
+                };
+                copy(ui, "titulo", "Copiar título", &p.titulo);
+                copy(ui, "descricao", "Copiar descrição", &p.descricao);
+                copy(ui, "tags", "Copiar tags", &p.tags);
+                copy(ui, "video", "Copiar caminho do vídeo", &p.video_path().display().to_string());
+                if ui.add(egui::Button::new(RichText::new("Abrir pasta").size(12.0)).min_size(vec2(0.0, 24.0))).clicked() {
+                    act = Some(YtAction::Reveal(p.thumbnail_path()));
+                }
+                let done = egui::Button::new(RichText::new("Já subi").size(12.0).color(Color32::WHITE)).fill(BTN_PRIMARY).min_size(vec2(0.0, 24.0));
+                if ui.add(done).on_hover_text("Tira o card da lista e marca \"Publicado\" no calendário").clicked() {
+                    act = Some(YtAction::Uploaded(p.dir.clone(), p.id.clone()));
+                }
+            });
+        });
+    act
+}
+
+/// Times from the bot: UTC (`…Z`) shown in local time as `dd/mm HH:MM`; others (local, with offset) as written.
+fn yt_time(iso: &str) -> String {
+    match youtube::parse_utc(iso) {
+        Some(unix) => platform::local_datetime(unix),
+        None => youtube::short_time(iso),
+    }
 }
 
 /// ClickUp settings page (C10): token (write-only), workspace, stage field and done stage.

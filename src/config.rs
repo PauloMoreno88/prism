@@ -18,6 +18,8 @@ pub struct Config {
     pub clickup: crate::clickup::ClickUpConfig,
     /// Developer Hub vault.
     pub hub: crate::hub::HubConfig,
+    /// Night bot of the YouTube system (docs/SPEC-youtube.md).
+    pub youtube: crate::youtube::YoutubeConfig,
 }
 
 /// A system of the panel, opened from the Home (H1).
@@ -27,6 +29,7 @@ pub enum Source {
     ClickUp,
     Reminders,
     Hub,
+    YouTube,
 }
 
 impl Default for Config {
@@ -38,6 +41,7 @@ impl Default for Config {
             review: Default::default(),
             clickup: Default::default(),
             hub: Default::default(),
+            youtube: Default::default(),
         }
     }
 }
