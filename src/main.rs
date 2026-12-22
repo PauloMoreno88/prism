@@ -13,6 +13,7 @@ mod reminders;
 mod review;
 mod toast;
 mod worker;
+mod youtube;
 
 use std::sync::mpsc;
 
