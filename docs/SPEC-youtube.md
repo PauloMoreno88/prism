@@ -35,7 +35,8 @@ Make each video the night bot finished easy to upload by hand: one card per vide
 | Y5 | Top of the system: a `Rodar às 02:00` switch showing the state from `agendar status`, and the next run time. |
 | Y6 | Last run: start, end, result, one line per channel (result, stage, warnings), waits for the Codex quota. On error: the message, the last 20 actions and a link that opens the screenshot. |
 | Y7 | A missing folder, unreadable JSON or a missing `node` shows a short pt-BR message in this system only. |
-| Y8 | Files are read when the system opens, on refresh and every 5 min, off the UI thread. |
+| Y8 | Files are read when the system opens, on refresh and every 5 min (every 20 s while the bot runs, Y9), off the UI thread. |
+| Y9 | Live status from the bot's `estado/agora.json` (user request, 2026-12-23): an `Agora` block at the top of the system (what the bot is doing, what it is waiting for and until when, each channel's stage) and one line on the Home card. No heartbeat for 3 min while running → `Sem sinal do bot há N min`. A stopped bot shows `Bot parado · terminou …`. |
 
 ## Acceptance criteria
 | ID | Criterion |
@@ -46,6 +47,7 @@ Make each video the night bot finished easy to upload by hand: one card per vide
 | CA4 | Switch on → `agendar status` reports `ligado`; switch off → `desligado`. A command failure reverts the switch and shows the error. |
 | CA5 | Given `ultima-execucao.json` with `resultado: "falhou"`, the system shows the error and the last actions, and the Home shows the red line. |
 | CA6 | With an invalid packages folder, GitHub, ClickUp, Lembretes and Hub keep working. |
+| CA7 | Given `agora.json` with `ativo: true` and `esperando: render no Vellum: Frances, Ingles`, the Home shows `Bot esperando: render no Vellum: Frances, Ingles`; with no heartbeat for 3 min it shows `Sem sinal do bot`. A half-written file is skipped, not a warning. |
 
 ## Tests
 - Unit: package parsing and validation, sorting and filtering, `subido` atomic write, calendar state merge (keeps other keys), last-run parsing, `agendar status` output parsing.
@@ -68,4 +70,5 @@ Make each video the night bot finished easy to upload by hand: one card per vide
 | CA5 | `youtube::tests::ca5_last_run_failed`; running app shows `Última execução · tudo certo` from the real `ultima-execucao.json` |
 | CA6 | `youtube::tests::ca6_missing_bot_is_an_error_for_this_system_only` (separate state and thread, as the Hub) |
 | Abrir pasta | Running app: Explorer opens the package folder with `thumbnail` selected (needed `raw_arg` for `/select,"path"` and backslashes in the bot paths) |
+| CA7 | `youtube::tests::y9_live_status`; running app with a test `agora.json`: Home shows `Bot esperando: render no Vellum: Frances, Ingles` (the `Agora` block of the system view was not captured on screen: the panel hides when it loses focus during scripted clicks) |
 | Independent review | **Pending** (complex-development requires it before merge) |

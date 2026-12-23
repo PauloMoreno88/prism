@@ -813,8 +813,9 @@ impl GhApp {
             self.yt_schedule_busy = false;
             self.yt_schedule = Some(s);
         }
-        // Y8: the bot writes packages during the night; reread every 5 min.
-        if self.time - self.yt_loaded_at > 300.0 {
+        // Y8: the bot writes packages during the night; reread every 5 min, every 20 s while it runs (Y9).
+        let every = if self.yt_live_active() { 20.0 } else { 300.0 };
+        if self.time - self.yt_loaded_at > every {
             self.load_youtube();
         }
         while let Ok(h) = self.hub_rx.try_recv() {
@@ -1851,8 +1852,16 @@ impl GhApp {
         }
     }
 
-    /// YouTube system (docs/SPEC-youtube.md Y2–Y7).
+    /// The bot says it is running (Y9).
+    fn yt_live_active(&self) -> bool {
+        matches!(&self.youtube, Some(Ok(y)) if y.live.as_ref().is_some_and(|l| l.ativo))
+    }
+
+    /// YouTube system (docs/SPEC-youtube.md Y2–Y7, Y9).
     fn youtube_ui(&mut self, ui: &mut Ui) {
+        if self.yt_live_active() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(20));
+        }
         let mut act: Option<YtAction> = None;
         let (mut retry, mut setup) = (false, false);
         let now = self.time;
@@ -1878,6 +1887,7 @@ impl GhApp {
                         if let Some(a) = yt_schedule_ui(ui, schedule.as_ref(), busy) {
                             act = Some(a);
                         }
+                        yt_live_ui(ui, y.live.as_ref(), unix_now());
                         if let Some(r) = &y.last_run {
                             yt_last_run_ui(ui, r, &mut act);
                         }
@@ -2056,6 +2066,11 @@ impl GhApp {
                     n => (format!("{n} vídeos prontos para subir"), ACCENT),
                 };
                 ui.label(RichText::new(txt).size(12.5).color(col));
+                if let Some(l) = y.live.as_ref().filter(|l| l.ativo) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(20));
+                    let (line, col) = yt_live_line(l, now);
+                    ui.add(egui::Label::new(RichText::new(line).size(12.0).color(col)).truncate());
+                }
                 if let Some(r) = y.last_run.as_ref().filter(|r| r.failed()) {
                     let t = if r.resultado == "parcial" { "A última execução ficou parcial" } else { "A última execução falhou" };
                     ui.label(RichText::new(t).size(12.0).color(DANGER));
@@ -3227,6 +3242,78 @@ fn youtube_settings_ui(ui: &mut Ui, c: &mut youtube::YoutubeConfig) {
                 .color(MUTED),
         );
     });
+}
+
+/// `há 5 min`, `há 2 h 10 min` or `agora` since an ISO time in UTC.
+fn yt_ago(iso: &str, now: i64) -> String {
+    let Some(at) = youtube::parse_utc(iso) else { return String::new() };
+    match (now - at).max(0) / 60 {
+        0 => "agora".to_owned(),
+        m if m < 60 => format!("há {m} min"),
+        m => format!("há {} h {} min", m / 60, m % 60),
+    }
+}
+
+/// One line for the Home card (Y9): stale, waiting or doing.
+fn yt_live_line(l: &youtube::Live, now: i64) -> (String, Color32) {
+    if let Some(m) = l.silent_minutes(now).filter(|_| l.stale(now)) {
+        return (format!("Sem sinal do bot há {m} min: pode ter parado"), DANGER);
+    }
+    if let Some(w) = &l.esperando {
+        let until = w.ate.as_deref().map(|t| format!(" até {}", yt_time(t))).unwrap_or_default();
+        return (format!("Bot esperando: {}{until}", w.texto), ATTENTION);
+    }
+    match &l.fazendo {
+        Some(f) => (format!("Bot: {}", f.texto), TEAL),
+        None => ("Bot rodando".to_owned(), TEAL),
+    }
+}
+
+/// Y9: what the bot is doing or waiting for right now.
+fn yt_live_ui(ui: &mut Ui, live: Option<&youtube::Live>, now: i64) {
+    let Some(l) = live else { return };
+    ui.add_space(4.0);
+    if !l.ativo {
+        let when = l.fim.as_deref().map(|t| format!(" · terminou {}", yt_time(t))).unwrap_or_default();
+        ui.label(RichText::new(format!("Bot parado{when}")).size(12.0).color(MUTED));
+        return;
+    }
+    let cmd = match l.comando.as_deref() {
+        Some("rodar") => "execução da noite",
+        Some("completar") => "completando imagens",
+        Some("empacotar") => "montando pacotes",
+        Some(other) => other,
+        None => "rodando",
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Agora").font(semibold(13.0)).color(TEXT));
+        ui.label(RichText::new(cmd).size(12.5).color(TEAL));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(format!("começou {}", yt_ago(&l.inicio, now))).size(11.5).color(MUTED));
+        });
+    });
+    if let Some(m) = l.silent_minutes(now).filter(|_| l.stale(now)) {
+        ui.label(RichText::new(format!("Sem sinal do bot há {m} min: ele pode ter parado ou travado.")).size(12.0).color(DANGER));
+    }
+    if let Some(w) = &l.esperando {
+        let until = w.ate.as_deref().map(|t| format!(" até {}", yt_time(t))).unwrap_or_default();
+        ui.label(RichText::new(format!("Esperando: {}{until} · {}", w.texto, yt_ago(&w.desde, now))).size(12.0).color(ATTENTION));
+    }
+    if let Some(f) = &l.fazendo {
+        let (label, col) = if l.esperando.is_some() { ("Último passo", MUTED) } else { ("Fazendo", TEAL) };
+        ui.add(egui::Label::new(RichText::new(format!("{label}: {} · {}", f.texto, yt_ago(&f.desde, now))).size(12.0).color(col)).wrap());
+    }
+    for c in &l.canais {
+        let who = c.canal.clone().unwrap_or_else(|| c.lang.to_uppercase());
+        let state = c.resultado.as_deref().or(c.etapa.as_deref()).unwrap_or("?");
+        let col = match c.resultado.as_deref() {
+            Some("ok") => OPEN,
+            Some("falhou") => DANGER,
+            Some(_) => ATTENTION,
+            None => MUTED,
+        };
+        ui.label(RichText::new(format!("{who}: {state}")).size(11.5).color(col));
+    }
 }
 
 /// Y5: the 02:00 switch and the next run.

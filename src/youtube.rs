@@ -130,6 +130,51 @@ impl LastRun {
     }
 }
 
+/// Y9: what the bot is doing or waiting for right now (`estado/agora.json`, rewritten every step and
+/// every minute while it runs).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Live {
+    pub ativo: bool,
+    pub comando: Option<String>,
+    pub inicio: String,
+    pub atualizado_em: String,
+    pub fazendo: Option<LiveStep>,
+    pub esperando: Option<LiveWait>,
+    pub canais: Vec<ChannelRun>,
+    pub fim: Option<String>,
+    pub resultado: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LiveStep {
+    pub texto: String,
+    pub desde: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LiveWait {
+    pub texto: String,
+    pub ate: Option<String>,
+    pub desde: String,
+}
+
+/// Minutes without a heartbeat after which a running bot is shown as possibly stopped (Y9).
+pub const STALE_MIN: i64 = 3;
+
+impl Live {
+    /// Minutes since the last heartbeat, when the bot says it is running.
+    pub fn silent_minutes(&self, now: i64) -> Option<i64> {
+        let at = parse_utc(&self.atualizado_em)?;
+        self.ativo.then_some((now - at).max(0) / 60)
+    }
+    pub fn stale(&self, now: i64) -> bool {
+        self.silent_minutes(now).is_some_and(|m| m >= STALE_MIN)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Youtube {
     /// Ready to upload, newest first (Y2).
@@ -137,6 +182,7 @@ pub struct Youtube {
     /// Already uploaded, newest first, at most `MAX_UPLOADED` (Y4).
     pub uploaded: Vec<Package>,
     pub last_run: Option<LastRun>,
+    pub live: Option<Live>,
     pub warnings: Vec<String>,
     pub paths: Option<BotPaths>,
 }
@@ -176,6 +222,10 @@ pub fn load(cfg: &YoutubeConfig) -> Result<Youtube, String> {
             Ok(r) => out.last_run = Some(r),
             Err(e) => out.warnings.push(format!("ultima-execucao.json inválido: {e}")),
         }
+    }
+    if let Ok(text) = std::fs::read_to_string(bot.join("estado").join("agora.json")) {
+        // Read while the bot rewrites it: a half file is skipped until the next read, not a warning.
+        out.live = serde_json::from_str::<Live>(&text).ok();
     }
     out.paths = Some(paths);
     Ok(out)
@@ -430,6 +480,30 @@ mod tests {
         assert!(r.failed());
         assert_eq!(r.canais[0].erro.as_deref(), Some("botão sumiu"));
         assert_eq!(r.ultimas_acoes[0].texto, "passo 1");
+    }
+
+    #[test]
+    fn y9_live_status() {
+        let d = tmp("y9");
+        let cfg = bot_with(&d, &[]);
+        std::fs::create_dir_all(d.join("estado")).unwrap();
+        std::fs::write(
+            d.join("estado").join("agora.json"),
+            r#"{"versao":1,"ativo":true,"pid":1,"comando":"rodar","inicio":"2026-12-23T05:00:00.000Z","atualizadoEm":"2026-12-23T05:10:00.000Z","fazendo":{"texto":"fr: gerando o roteiro (Claude Opus)","desde":"2026-12-23T05:08:00.000Z"},"esperando":{"texto":"render no Vellum: Frances","ate":null,"desde":"2026-12-23T05:09:00.000Z"},"canais":[{"lang":"fr","canal":"Moteur Magique","etapa":"renderizando"}]}"#,
+        )
+        .unwrap();
+        let l = load(&cfg).unwrap().live.unwrap();
+        assert!(l.ativo);
+        assert_eq!(l.esperando.as_ref().unwrap().texto, "render no Vellum: Frances");
+        assert_eq!(l.canais[0].etapa.as_deref(), Some("renderizando"));
+        let at = parse_utc("2026-12-23T05:10:00.000Z").unwrap();
+        assert!(!l.stale(at + 2 * 60));
+        assert!(l.stale(at + 3 * 60));
+        // Half written file: no live status, no warning.
+        std::fs::write(d.join("estado").join("agora.json"), "{\"ativo\":tr").unwrap();
+        let y = load(&cfg).unwrap();
+        assert!(y.live.is_none());
+        assert!(!y.warnings.iter().any(|w| w.contains("agora")));
     }
 
     #[test]
